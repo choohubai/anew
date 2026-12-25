@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>anew · Agent 配置</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/panel.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand"><span class="mark" aria-hidden="true">a</span><strong>anew</strong></div>
+      <nav aria-label="主菜单"><button type="button" id="agent-menu" aria-current="page">Agent</button><button type="button" id="proxy-menu">代理</button></nav>
+    </aside>
+    <main>
+      <h1 id="page-title">Agent</h1>
+      <p id="home-status" role="status"></p>
+      <div id="profiles" class="agent-list"></div>
+      <p id="proxy-page" class="empty" hidden>代理功能暂未开放。</p>
+    </main>
+  </div>
+  <dialog id="profile-dialog" aria-labelledby="editor-title">
+    <header class="dialog-top"><h2 id="editor-title">编辑 Agent</h2><button type="button" id="close-editor" aria-label="关闭编辑">×</button></header>
+    <form id="editor" autocomplete="off">
+        <fieldset id="fields">
+          <section aria-labelledby="general"><h2 id="general">基本信息</h2>
+            <label class="field"><span>名称</span><input id="name" required placeholder="例如：我的 Claude"></label>
+            <label class="field"><span>Base URL</span><input id="base-url" type="url" required placeholder="https://example.com/v1"></label>
+          </section>
+          <section aria-labelledby="credentials"><div class="section-title"><div><h2 id="credentials">API 密钥</h2><p>添加多把密钥，分别获取各自可用的模型。</p></div><button id="add-key" type="button">＋ 添加密钥</button></div><div id="keys" class="rows"></div><p id="key-origin" hidden>Base URL 的来源已变更，请添加该供应商的密钥。</p></section>
+          <section aria-labelledby="catalog"><div class="section-title"><div><h2 id="catalog">模型</h2><p id="model-count">可选择多个模型。</p></div><button id="fetch" type="button">获取模型</button></div><div id="models" class="rows"></div></section>
+          <footer><p id="status" role="status" aria-live="polite"></p><button type="submit" class="primary">保存配置</button></footer>
+        </fieldset>
+    </form>
+  </dialog>
+</body>
+</html>

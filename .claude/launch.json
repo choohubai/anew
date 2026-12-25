@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "anew-agent-panel",
+      "runtimeExecutable": "./target/debug/anew",
+      "runtimeArgs": ["panel", "17883"],
+      "port": 17883,
+      "url": "http://127.0.0.1:17883"
+    }
+  ]
+}
