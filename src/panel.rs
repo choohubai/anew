@@ -1,279 +1,618 @@
-use std::io::Read;
+use std::{convert::Infallible, io, net::Ipv4Addr, sync::Arc, time::Duration};
 
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header,
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tiny_http::{Header, Method, Request, Response, Server};
-#[cfg(test)]
+use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use uuid::Uuid;
 
-use crate::agent_config::{Agent, EditError, EditResult, KeyChanges, Profile, Store};
+use crate::agent_config::{
+    self, Agent, EditError, EditResult, FetchResult, KeyChanges, Profile, SaveResult, Store,
+};
 
 const INDEX: &str = include_str!("panel/index.html");
 const STYLE: &str = include_str!("panel/panel.css");
 const SCRIPT: &str = include_str!("panel/panel.js");
 const CLAUDE_ICON: &str = include_str!("panel/icons/claude.svg");
 const GPT_ICON: &str = include_str!("panel/icons/gpt.svg");
-const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_MODEL_JOBS: usize = 2;
+const MAX_WRITE_JOBS: usize = 4;
+const MAX_CONNECTIONS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MODEL_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FetchRequest {
     agent: Agent,
     base_url: String,
     keys: KeyChanges,
+    revision: Option<Uuid>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct SaveRequest {
     profile: Profile,
     keys: KeyChanges,
+    revision: Option<Uuid>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AvailabilityRequest {
     agent: Agent,
     enabled: bool,
+    revision: Option<Uuid>,
 }
 
-/// Serves the Agent editor locally, without starting or editing a Harness.
-pub fn serve(store: Store, port: u16) -> Result<(), &'static str> {
-    let server = Server::http((std::net::Ipv4Addr::LOCALHOST, port))
-        .map_err(|_| "无法启动本地 Agent 面板")?;
-    let address = server.server_addr().to_ip().ok_or("无法读取本地面板地址")?;
-    let hosts = [address.to_string(), format!("localhost:{}", address.port())];
-    println!("Agent 配置面板：http://{address}");
-    for request in server.incoming_requests() {
-        handle(request, &store, &hosts);
+#[derive(Deserialize, Serialize)]
+enum WorkerRequest {
+    Models(FetchRequest),
+    Save(SaveRequest),
+    Availability(AvailabilityRequest),
+    Recover,
+}
+
+impl WorkerRequest {
+    fn execute(self, store: &Store) -> EditResult<WorkerReply> {
+        match self {
+            Self::Models(input) => store
+                .fetch(
+                    input.agent,
+                    &input.base_url,
+                    input.keys,
+                    input.revision,
+                    std::time::Instant::now() + MODEL_TIMEOUT,
+                )
+                .map(WorkerReply::Models),
+            Self::Save(input) => store
+                .save(input.profile, input.keys, input.revision)
+                .map(WorkerReply::Saved),
+            Self::Availability(input) => store
+                .set_enabled(input.agent, input.enabled, input.revision)
+                .map(WorkerReply::Saved),
+            Self::Recover => store
+                .recover()
+                .map(|()| WorkerReply::Recovered)
+                .map_err(EditError::from),
+        }
     }
-    Ok(())
 }
 
-/// Keeps the browser API on its own loopback origin and dispatches the editor's actions.
-fn handle(mut request: Request, store: &Store, hosts: &[String; 2]) {
-    let Some(host) =
-        header(&request, "Host").filter(|host| hosts.iter().any(|allowed| allowed == host))
-    else {
-        respond(request, 403, "text/plain; charset=utf-8", "请求来源无效");
-        return;
+#[derive(Deserialize, Serialize)]
+enum WorkerReply {
+    Models(FetchResult),
+    Saved(SaveResult),
+    Recovered,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Limits {
+    selected: usize,
+    keys: usize,
+    key_bytes: usize,
+    name_bytes: usize,
+    url_bytes: usize,
+    request_bytes: usize,
+}
+
+struct Panel {
+    store: Arc<Store>,
+    hosts: [String; 2],
+    models: Semaphore,
+    model_timeout: Duration,
+    writes: Semaphore,
+}
+
+type Reply = Response<Full<Bytes>>;
+
+#[tokio::main]
+pub async fn serve(store: Store, port: u16) -> Result<(), &'static str> {
+    let model_timeout = match std::env::var("ANEW_MODEL_TIMEOUT_MS") {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms > 0 && *ms <= 30_000)
+            .map(Duration::from_millis)
+            .ok_or("ANEW_MODEL_TIMEOUT_MS 必须为 1 到 30000 的整数")?,
+        Err(std::env::VarError::NotPresent) => MODEL_TIMEOUT,
+        Err(_) => return Err("ANEW_MODEL_TIMEOUT_MS 无效"),
     };
-    let origin = format!("http://{host}");
-    let is_own_post = header(&request, "Origin") == Some(origin.as_str())
-        && header(&request, "Content-Type") == Some("application/json");
-    if *request.method() == Method::Post && !is_own_post {
-        respond(request, 403, "text/plain; charset=utf-8", "请求来源无效");
-        return;
-    }
-    match (request.method(), request.url()) {
-        (&Method::Get, "/") => respond(request, 200, "text/html; charset=utf-8", INDEX),
-        (&Method::Get, "/panel.css") => respond(request, 200, "text/css; charset=utf-8", STYLE),
-        (&Method::Get, "/panel.js") => {
-            respond(request, 200, "text/javascript; charset=utf-8", SCRIPT)
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|_| "无法启动本地 Agent 面板")?;
+    let address = listener.local_addr().map_err(|_| "无法读取本地面板地址")?;
+    println!("Agent 配置面板：http://{address}");
+    let store = Arc::new(store);
+    let startup = Arc::clone(&store);
+    tokio::spawn(async move {
+        if let Err(error) = run_worker(
+            &startup,
+            WorkerRequest::Recover,
+            tokio::time::Instant::now() + WRITE_TIMEOUT,
+        )
+        .await
+        {
+            eprintln!("{error}");
         }
-        (&Method::Get, "/icons/claude.svg") => respond(request, 200, "image/svg+xml", CLAUDE_ICON),
-        (&Method::Get, "/icons/gpt.svg") => respond(request, 200, "image/svg+xml", GPT_ICON),
-        (&Method::Get, "/api/profiles") => {
-            let result = store.list().map_err(EditError::from);
-            respond_json(request, result);
-        }
-        (&Method::Post, "/api/models") => {
-            let result = read_json::<FetchRequest>(&mut request)
-                .and_then(|input| store.fetch(input.agent, &input.base_url, input.keys));
-            respond_json(request, result);
-        }
-        (&Method::Post, "/api/profiles") => {
-            let result = read_json::<SaveRequest>(&mut request)
-                .and_then(|input| store.save(input.profile, input.keys));
-            respond_json(request, result);
-        }
-        (&Method::Post, "/api/availability") => {
-            let result = read_json::<AvailabilityRequest>(&mut request).and_then(|input| {
-                store
-                    .set_enabled(input.agent, input.enabled)
-                    .map_err(EditError::from)
-            });
-            respond_json(request, result);
-        }
-        _ => respond(request, 404, "text/plain; charset=utf-8", "未找到页面"),
+    });
+    accept(listener, store, model_timeout)
+        .await
+        .map_err(|_| "无法接受面板连接")
+}
+
+async fn accept(
+    listener: TcpListener,
+    store: Arc<Store>,
+    model_timeout: Duration,
+) -> io::Result<()> {
+    let address = listener.local_addr()?;
+    let state = Arc::new(Panel {
+        store,
+        hosts: [address.to_string(), format!("localhost:{}", address.port())],
+        models: Semaphore::new(MAX_MODEL_JOBS),
+        model_timeout,
+        writes: Semaphore::new(MAX_WRITE_JOBS),
+    });
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+            continue;
+        };
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let connection = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(IO_TIMEOUT)
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |request| {
+                        let state = Arc::clone(&state);
+                        async move { Ok::<_, Infallible>(state.handle(request).await) }
+                    }),
+                );
+            // Also closes a client connection that never reads a completed response.
+            let _ = timeout(MODEL_TIMEOUT + IO_TIMEOUT + IO_TIMEOUT, connection).await;
+        });
     }
 }
 
-/// Reads one non-ambiguous request header.
-fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
-    let mut values = request
-        .headers()
+impl Panel {
+    async fn handle(&self, request: Request<Incoming>) -> Reply {
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let host = hosts.next().and_then(|value| value.to_str().ok());
+        let Some(host) = host.filter(|host| {
+            hosts.next().is_none() && self.hosts.iter().any(|allowed| allowed == host)
+        }) else {
+            return text(
+                StatusCode::FORBIDDEN,
+                "text/plain; charset=utf-8",
+                "请求来源无效",
+            );
+        };
+        let origin = format!("http://{host}");
+        let is_own_post = [
+            (header::ORIGIN, origin.as_str()),
+            (header::CONTENT_TYPE, "application/json"),
+        ]
         .iter()
-        .filter(|header| header.field.equiv(name));
-    let value = values.next()?.value.as_str();
-    values.next().is_none().then_some(value)
+        .all(|(name, expected)| {
+            let mut values = request.headers().get_all(name).iter();
+            values.next().is_some_and(|value| value == *expected) && values.next().is_none()
+        });
+        if request.method() == Method::POST && !is_own_post {
+            return text(
+                StatusCode::FORBIDDEN,
+                "text/plain; charset=utf-8",
+                "请求来源无效",
+            );
+        }
+        match (request.method(), request.uri().path()) {
+            (&Method::GET, "/") => text(StatusCode::OK, "text/html; charset=utf-8", INDEX),
+            (&Method::GET, "/panel.css") => text(StatusCode::OK, "text/css; charset=utf-8", STYLE),
+            (&Method::GET, "/panel.js") => {
+                text(StatusCode::OK, "text/javascript; charset=utf-8", SCRIPT)
+            }
+            (&Method::GET, "/icons/claude.svg") => {
+                text(StatusCode::OK, "image/svg+xml", CLAUDE_ICON)
+            }
+            (&Method::GET, "/icons/gpt.svg") => text(StatusCode::OK, "image/svg+xml", GPT_ICON),
+            (&Method::GET, "/api/limits") => json(Ok(Limits {
+                selected: agent_config::MAX_SELECTED,
+                keys: agent_config::MAX_KEYS,
+                key_bytes: agent_config::MAX_KEY_BYTES,
+                name_bytes: agent_config::MAX_NAME_BYTES,
+                url_bytes: agent_config::MAX_URL_BYTES,
+                request_bytes: agent_config::MAX_REQUEST_BYTES,
+            })),
+            (&Method::GET, "/api/profiles") => {
+                let store = Arc::clone(&self.store);
+                json(blocking(move || store.list().map_err(EditError::from)).await)
+            }
+            (&Method::POST, "/api/models") => json(self.models(request.into_body()).await),
+            (&Method::POST, "/api/profiles") => {
+                json(self.write(request.into_body(), WorkerRequest::Save).await)
+            }
+            (&Method::POST, "/api/availability") => json(
+                self.write(request.into_body(), WorkerRequest::Availability)
+                    .await,
+            ),
+            _ => text(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                "未找到页面",
+            ),
+        }
+    }
+
+    async fn models(&self, body: Incoming) -> EditResult<FetchResult> {
+        let deadline = tokio::time::Instant::now() + self.model_timeout;
+        let input = read_json(body).await?;
+        let _permit = self
+            .models
+            .try_acquire()
+            .map_err(|_| "正在获取模型的请求过多，请稍后再试")?;
+        match run_worker(&self.store, WorkerRequest::Models(input), deadline).await? {
+            WorkerReply::Models(result) => Ok(result),
+            _ => Err("模型程序返回了错误的结果类型".into()),
+        }
+    }
+
+    async fn write<T: DeserializeOwned>(
+        &self,
+        body: Incoming,
+        action: impl FnOnce(T) -> WorkerRequest,
+    ) -> EditResult<SaveResult> {
+        let input = read_json(body).await?;
+        let _permit = self
+            .writes
+            .try_acquire()
+            .map_err(|_| "正在处理配置，请稍后再试")?;
+        let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+        let WorkerReply::Saved(mut result) =
+            run_worker(&self.store, action(input), deadline).await?
+        else {
+            return Err("配置程序返回了错误的结果类型".into());
+        };
+        if result.cleanup_pending {
+            result.cleanup_pending = false;
+            if let Err(error) = run_worker(&self.store, WorkerRequest::Recover, deadline).await {
+                result.warning = Some(format!("凭据清理未完成：{error}"));
+            }
+        }
+        Ok(result)
+    }
 }
 
-/// Decodes a bounded input without including request bodies in errors.
-fn read_json<T: DeserializeOwned>(request: &mut Request) -> EditResult<T> {
-    let mut bytes = Vec::new();
-    request
-        .as_reader()
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "无法读取配置请求")?;
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err("配置请求过大".into());
-    }
+async fn blocking<T: Send + 'static>(
+    action: impl FnOnce() -> EditResult<T> + Send + 'static,
+) -> EditResult<T> {
+    tokio::task::spawn_blocking(action)
+        .await
+        .map_err(|_| EditError::from("无法处理配置请求"))?
+}
+
+async fn read_json<T: DeserializeOwned>(body: Incoming) -> EditResult<T> {
+    let bytes = timeout(
+        IO_TIMEOUT,
+        Limited::new(body, agent_config::MAX_REQUEST_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| "读取配置请求超时")?
+    .map_err(|_| "无法读取配置请求，或请求体超过限制")?
+    .to_bytes();
     serde_json::from_slice(&bytes).map_err(|_| "配置请求格式不正确".into())
 }
 
-/// Encodes only public views and redacted errors for the browser.
-fn respond_json<T: Serialize>(request: Request, result: EditResult<T>) {
-    let (status, encoded) = match result {
-        Ok(value) => (200, serde_json::to_string(&value)),
-        Err(error) => (400, serde_json::to_string(&error)),
+fn json<T: Serialize>(result: EditResult<T>) -> Reply {
+    let (code, body) = match result {
+        Ok(value) => (StatusCode::OK, serde_json::to_string(&value)),
+        Err(error) => (
+            if error.conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            serde_json::to_string(&error),
+        ),
     };
-    let (status, body) = encoded
-        .map(|body| (status, body))
-        .unwrap_or_else(|_| (500, r#"{"error":"无法编码响应"}"#.into()));
-    respond(request, status, "application/json; charset=utf-8", &body);
+    match body {
+        Ok(body) => text(code, "application/json; charset=utf-8", body),
+        Err(_) => text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "application/json; charset=utf-8",
+            r#"{"error":"无法编码响应"}"#,
+        ),
+    }
 }
 
-/// Sends a non-cacheable response and allows only the bundled panel resources.
-fn respond(request: Request, status: u16, content_type: &str, body: &str) {
-    let mut response = Response::from_string(body).with_status_code(status);
-    for (name, value) in [
-        ("Content-Type", content_type),
-        ("Cache-Control", "no-store"),
-        ("X-Content-Type-Options", "nosniff"),
-        ("Referrer-Policy", "no-referrer"),
-        (
-            "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-        ),
-    ] {
-        response.add_header(Header::from_bytes(name, value).expect("fixed response header"));
+fn text(code: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Reply {
+    Response::builder().status(code).header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Referrer-Policy", "no-referrer")
+        .header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        .body(Full::new(body.into())).expect("fixed response headers")
+}
+
+/// The system vault may wait indefinitely for user consent; a process, unlike a thread, can be stopped.
+#[cfg(not(test))]
+async fn run_worker(
+    _: &Store,
+    input: WorkerRequest,
+    deadline: tokio::time::Instant,
+) -> EditResult<WorkerReply> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+    let timed_out = match input {
+        WorkerRequest::Models(_) => "获取模型超时",
+        WorkerRequest::Recover => "清理系统凭据超时",
+        _ => "配置操作超时，请重新读取配置以确认是否已保存",
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out.into());
     }
-    // A browser navigating away can close the socket before it reads the response.
-    let _ = request.respond(response);
+    let executable = std::env::current_exe().map_err(|_| "无法定位配置工作程序")?;
+    let payload = serde_json::to_vec(&input).map_err(|_| "无法编码配置请求")?;
+    if payload.len() > agent_config::MAX_REQUEST_BYTES + 32 {
+        return Err("配置请求超过工作程序容量限制".into());
+    }
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .arg("--panel-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let mut worker = command.spawn().map_err(|_| "无法启动模型获取程序")?;
+    let exchange = async {
+        let mut stdin = worker.stdin.take().expect("piped stdin");
+        let mut stdout = worker
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take((MAX_REPLY_BYTES + 1) as u64);
+        stdin.write_all(&payload).await?;
+        drop(stdin);
+        let mut data = Vec::new();
+        stdout.read_to_end(&mut data).await?;
+        if data.len() > MAX_REPLY_BYTES || !worker.wait().await?.success() {
+            return Err(io::Error::other("model worker failed"));
+        }
+        Ok::<_, io::Error>(data)
+    };
+    match tokio::time::timeout_at(deadline, exchange).await {
+        Ok(Ok(data)) => serde_json::from_slice(&data).map_err(|_| "无法读取模型获取结果")?,
+        Ok(Err(_)) => {
+            let _ = worker.kill().await;
+            Err("配置工作程序异常退出".into())
+        }
+        Err(_) => {
+            let _ = worker.kill().await;
+            Err(timed_out.into())
+        }
+    }
+}
+
+#[cfg(test)]
+async fn run_worker(
+    store: &Store,
+    input: WorkerRequest,
+    _deadline: tokio::time::Instant,
+) -> EditResult<WorkerReply> {
+    tokio::task::block_in_place(|| input.execute(store))
+}
+
+pub fn worker() -> io::Result<()> {
+    use io::Read;
+    const MAX_INPUT: usize = agent_config::MAX_REQUEST_BYTES + 32;
+    let mut data = Vec::new();
+    io::stdin()
+        .take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_INPUT {
+        return Err(io::Error::other("worker request too large"));
+    }
+    let input: WorkerRequest = serde_json::from_slice(&data)?;
+    let store = Store::local().map_err(io::Error::other)?;
+    serde_json::to_writer(io::stdout().lock(), &input.execute(&store))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use serde_json::{Value, json};
 
-    /// Exercises origin isolation, multi-model save, and public reload over loopback.
-    #[test]
-    fn saves_and_reloads_a_credential_free_profile_through_the_panel_api() {
+    fn start(store: Store) -> (String, tokio::task::JoinHandle<io::Result<()>>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        (
+            origin,
+            tokio::spawn(accept(listener, Arc::new(store), MODEL_TIMEOUT)),
+        )
+    }
+
+    fn client() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_global(Some(IO_TIMEOUT))
+            .build()
+            .into()
+    }
+
+    fn post(
+        client: &ureq::Agent,
+        address: &str,
+        path: &str,
+        origin: &str,
+        body: &Value,
+    ) -> (u16, Value) {
+        let mut response = client
+            .post(format!("{address}{path}"))
+            .header("Origin", origin)
+            .header("Content-Type", "application/json")
+            .send_json(body)
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = if status == 403 {
+            Value::Null
+        } else {
+            response.body_mut().read_json().unwrap()
+        };
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saves_and_reloads_a_credential_free_profile_through_the_panel_api() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::for_test(directory.path().to_owned());
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let host = server.server_addr().to_string();
-        let port = server.server_addr().to_ip().unwrap().port();
-        let origin = format!("http://{host}");
-        let hosts = [host, format!("localhost:{port}")];
-        let worker = std::thread::spawn(move || {
-            for _ in 0..7 {
-                let request = server
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap();
-                handle(request, &store, &hosts);
+        let (origin, panel) = start(Store::for_test(directory.path().to_owned()));
+        let client = client();
+        tokio::task::block_in_place(|| {
+            let endpoint = "/api/profiles";
+            let mut request = json!({
+                "profile": {
+                    "agent": "gpt", "name": "API fixture", "baseUrl": "https://demo.invalid/v1",
+                    "models": [
+                        {"id": "a", "name": "First", "upstreamContext": 200000},
+                        {"id": "b", "name": "Second"}, {"id": "c", "name": "Unselected"}
+                    ],
+                    "selected": [{"id": "a"}, {"id": "b", "contextOverride": 64000}]
+                },
+                "keys": {"add": [{"id": Uuid::new_v4(), "secret": "fixture-key-one"},
+                                 {"id": Uuid::new_v4(), "secret": "fixture-key-two"}]}
+            });
+            assert_eq!(
+                post(
+                    &client,
+                    &origin,
+                    endpoint,
+                    "https://other.invalid",
+                    &request
+                )
+                .0,
+                403
+            );
+            let duplicate = Uuid::new_v4();
+            let first = request["keys"]["add"][0].clone();
+            let second = request["keys"]["add"][1].clone();
+            request["keys"]["add"][1] = json!({"id": duplicate, "secret": "  fixture-key-one  "});
+            assert_eq!(
+                post(&client, &origin, endpoint, &origin, &request),
+                (400, json!({"error":"这把密钥已存在", "key":duplicate}))
+            );
+            request["keys"]["add"][1] = second;
+            let (status, saved) = post(&client, &origin, endpoint, &origin, &request);
+            assert_eq!(status, 200, "{saved}");
+            let revision = &saved["saved"]["revision"];
+            let keys = json!({"add": [first]});
+            let save =
+                json!({"profile": saved["saved"]["profile"], "keys":keys, "revision":revision});
+            let fetch = json!({"agent":"gpt", "baseUrl":"https://demo.invalid/v1", "keys":keys, "revision":revision});
+            let expected = json!({"error":"这把密钥已存在", "key":first["id"]});
+            for (path, request) in [(endpoint, &save), ("/api/models", &fetch)] {
+                assert_eq!(
+                    post(&client, &origin, path, &origin, request),
+                    (400, expected.clone())
+                );
+            }
+            assert_eq!(
+                post(
+                    &client,
+                    &origin,
+                    "/api/availability",
+                    &origin,
+                    &json!({"agent":"gpt", "enabled":true, "revision":revision})
+                )
+                .0,
+                200
+            );
+            for (path, request) in [(endpoint, &save), ("/api/models", &fetch)] {
+                let (status, conflict) = post(&client, &origin, path, &origin, request);
+                assert_eq!(status, 409);
+                assert_eq!(conflict["conflict"], true);
             }
         });
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
-        let endpoint = format!("{origin}/api/profiles");
-        let payload = serde_json::json!({
-            "profile": {
-                "agent": "gpt", "name": "API fixture", "baseUrl": "https://demo.invalid/v1",
-                "models": [
-                    {"id": "a", "name": "First", "upstreamContext": 200000},
-                    {"id": "b", "name": "Second", "upstreamContext": null}
-                ],
-                "selected": [{"id": "a", "contextOverride": null}, {"id": "b", "contextOverride": 64000}]
-            },
-            "keys": {"add": [
-                {"id": Uuid::new_v4(), "secret": "not-a-real-credential"},
-                {"id": Uuid::new_v4(), "secret": "only-a-test-credential"}
-            ]}
-        });
-        let forbidden = client
-            .post(&endpoint)
-            .header("Origin", "https://other.invalid")
-            .header("Content-Type", "application/json")
-            .send_json(&payload)
-            .unwrap();
-        assert_eq!(forbidden.status().as_u16(), 403);
-        let duplicate_row = Uuid::new_v4();
-        let mut duplicate = payload.clone();
-        duplicate["keys"]["add"][1] = serde_json::json!({
-            "id": duplicate_row,
-            "secret": format!("  {}  ", payload["keys"]["add"][0]["secret"].as_str().unwrap())
-        });
-        let mut rejected = client
-            .post(&endpoint)
-            .header("Origin", &origin)
-            .header("Content-Type", "application/json")
-            .send_json(&duplicate)
-            .unwrap();
-        assert_eq!(rejected.status().as_u16(), 400);
-        let error: serde_json::Value = rejected.body_mut().read_json().unwrap();
-        assert_eq!(
-            error,
-            serde_json::json!({"error":"这把密钥已存在", "key":duplicate_row})
-        );
-        let saved = client
-            .post(&endpoint)
-            .header("Origin", &origin)
-            .header("Content-Type", "application/json")
-            .send_json(&payload)
-            .unwrap();
-        assert_eq!(saved.status().as_u16(), 200);
-        let mut saved = saved;
-        let profile: serde_json::Value = saved.body_mut().read_json().unwrap();
-        let new_row = Uuid::new_v4();
-        let changes = serde_json::json!({"add": [
-            {"id": new_row, "secret": payload["keys"]["add"][0]["secret"]}
-        ]});
-        let update = serde_json::json!({"profile": profile["saved"]["profile"], "keys": changes});
-        let fetch = serde_json::json!({
-            "agent":"gpt", "baseUrl":"https://demo.invalid/v1", "keys":changes
-        });
-        for (path, body) in [("profiles", update), ("models", fetch)] {
-            let mut rejected = client
-                .post(format!("{origin}/api/{path}"))
-                .header("Origin", &origin)
-                .header("Content-Type", "application/json")
-                .send_json(&body)
-                .unwrap();
-            assert_eq!(rejected.status().as_u16(), 400);
-            let error: serde_json::Value = rejected.body_mut().read_json().unwrap();
+        panel.abort();
+        let (origin, panel) = start(Store::for_test(directory.path().to_owned()));
+        tokio::task::block_in_place(|| {
+            let mut response = client.get(format!("{origin}/api/profiles")).call().unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.headers()["Cache-Control"], "no-store");
+            let text = response.body_mut().read_to_string().unwrap();
+            let profiles: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(profiles.as_array().unwrap().len(), 1);
+            assert_eq!(profiles[0]["enabled"], true);
+            assert_eq!(profiles[0]["needsRestart"], true);
+            assert_eq!(profiles[0]["keyIds"].as_array().unwrap().len(), 2);
             assert_eq!(
-                error,
-                serde_json::json!({"error":"这把密钥已存在", "key":new_row})
+                profiles[0]["profile"]["models"].as_array().unwrap().len(),
+                2
             );
-        }
-        let enabled = client
-            .post(format!("{origin}/api/availability"))
-            .header("Origin", &origin)
-            .header("Content-Type", "application/json")
-            .send_json(serde_json::json!({"agent":"gpt", "enabled":true}))
-            .unwrap();
-        assert_eq!(enabled.status().as_u16(), 200);
-        let mut response = client.get(&endpoint).call().unwrap();
-        let text = response.body_mut().read_to_string().unwrap();
-        let profiles: serde_json::Value = serde_json::from_str(&text).unwrap();
-        worker.join().unwrap();
-        assert_eq!(profiles.as_array().unwrap().len(), 1);
-        assert_eq!(profiles[0]["enabled"], true);
-        assert_eq!(profiles[0]["needsRestart"], true);
-        assert_eq!(profiles[0]["keyIds"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            profiles[0]["profile"]["models"][0]["upstreamContext"],
-            200000
-        );
-        assert_eq!(
-            profiles[0]["profile"]["selected"][1]["contextOverride"],
-            64000
-        );
-        assert!(!text.contains("test-credential") && !text.contains("real-credential"));
+            assert_eq!(
+                profiles[0]["profile"]["models"][0]["upstreamContext"],
+                200000
+            );
+            assert_eq!(
+                profiles[0]["profile"]["selected"][1]["contextOverride"],
+                64000
+            );
+            assert!(!text.contains("fixture-key") && !text.contains("key_scope"));
+        });
+        panel.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_catalogs_do_not_block_profile_reads_or_exceed_job_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let (origin, panel) = start(Store::for_test(directory.path().to_owned()));
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let request = json!({"agent":"gpt", "baseUrl":format!("http://{}", upstream.server_addr()),
+            "keys":{"add":[{"id":Uuid::new_v4(), "secret":"test-key"}]}});
+        let client = client();
+        let fetch = || post(&client, &origin, "/api/models", &origin, &request);
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..MAX_MODEL_JOBS).map(|_| scope.spawn(&fetch)).collect();
+                let upstream_calls: Vec<_> = (0..MAX_MODEL_JOBS)
+                    .map(|_| upstream.recv_timeout(IO_TIMEOUT).unwrap().unwrap())
+                    .collect();
+                assert_eq!(fetch().0, 400);
+                assert_eq!(
+                    client
+                        .get(format!("{origin}/api/profiles"))
+                        .call()
+                        .unwrap()
+                        .status()
+                        .as_u16(),
+                    200
+                );
+                for call in upstream_calls {
+                    call.respond(tiny_http::Response::from_string(r#"{"data":[]}"#))
+                        .unwrap();
+                }
+                for job in jobs {
+                    assert_eq!(job.join().unwrap().0, 200);
+                }
+            })
+        });
+        panel.abort();
     }
 }

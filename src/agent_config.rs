@@ -5,7 +5,7 @@ use std::{
     io::{self, BufReader},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,18 +15,51 @@ use uuid::Uuid;
 pub type ConfigResult<T> = Result<T, &'static str>;
 pub type EditResult<T> = Result<T, EditError>;
 
-#[derive(Debug, Serialize)]
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_CATALOG_MODELS: usize = 512;
+const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SELECTED: usize = 64;
+pub const MAX_KEYS: usize = 16;
+pub const MAX_KEY_BYTES: usize = 2048;
+pub const MAX_NAME_BYTES: usize = 256;
+pub const MAX_URL_BYTES: usize = 2048;
+const MAX_MODEL_FIELD_BYTES: usize = 512;
+const MAX_CONTEXT: u64 = (1 << 53) - 1;
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct EditError {
-    error: &'static str,
+    error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflict: bool,
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
 }
 
 impl From<&'static str> for EditError {
-    /// Converts an existing configuration message to the panel's error shape.
     fn from(error: &'static str) -> Self {
-        Self { error, key: None }
+        Self {
+            error: error.into(),
+            key: None,
+            conflict: false,
+        }
     }
+}
+
+fn check_revision(previous: Option<&SavedProfile>, revision: Option<Uuid>) -> EditResult<()> {
+    if previous.map(|old| old.revision) == revision {
+        return Ok(());
+    }
+    Err(EditError {
+        error: "配置已在其他窗口更改，请先查看最新版本".into(),
+        key: None,
+        conflict: true,
+    })
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -61,7 +94,14 @@ pub struct Profile {
     pub selected: Vec<Selection>,
 }
 
-#[derive(Deserialize)]
+impl Profile {
+    fn keep_selected_models(&mut self) {
+        let selected: BTreeSet<_> = self.selected.iter().map(|model| &model.id).collect();
+        self.models.retain(|model| selected.contains(&model.id));
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyChanges {
     #[serde(default)]
@@ -70,13 +110,13 @@ pub struct KeyChanges {
     pub add: Vec<KeyInput>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct KeyInput {
     id: Uuid,
     secret: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchResult {
     pub models: Vec<Model>,
@@ -84,10 +124,10 @@ pub struct FetchResult {
     pub successful_keys: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct KeyFailure {
     pub key: Uuid,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -97,11 +137,37 @@ pub struct SavedProfile {
     pub key_ids: Vec<Uuid>,
     pub enabled: bool,
     pub needs_restart: bool,
+    #[serde(default = "Uuid::nil")]
+    pub revision: Uuid,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct ConfigFile {
     agents: Vec<SavedProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_scope: Option<String>,
+    #[serde(skip)]
+    present: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CredentialJournal {
+    key_scope: String,
+    // A committed baseline must exist before any IDs are added here.
+    pending: BTreeSet<Uuid>,
+}
+
+impl CredentialJournal {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn check_snapshot(&self, file: &ConfigFile) -> ConfigResult<()> {
+        if !file.present && !self.pending.is_empty() {
+            return Err("配置文件缺失，无法确认凭据归属；请恢复配置文件后重试");
+        }
+        Ok(())
+    }
 }
 
 impl ConfigFile {
@@ -113,18 +179,43 @@ impl ConfigFile {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveResult {
     pub saved: SavedProfile,
-    pub warning: Option<&'static str>,
+    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
+}
+
+struct PreparedFetch {
+    agent: Agent,
+    upstream: String,
+    key_scope: Option<String>,
+    retained: Vec<Uuid>,
+    added: Vec<KeyInput>,
+}
+
+impl PreparedFetch {
+    fn run_with_keys(
+        self,
+        retained: Vec<(Uuid, ConfigResult<String>)>,
+        deadline: Instant,
+    ) -> EditResult<FetchResult> {
+        validate_key_values(&retained, &self.added, false)?;
+        let keys = retained
+            .into_iter()
+            .chain(self.added.into_iter().map(|key| (key.id, Ok(key.secret))));
+        fetch_models(self.agent, &provider_url(&self.upstream)?, keys, deadline)
+            .map_err(EditError::from)
+    }
 }
 
 pub struct Store {
     directory: PathBuf,
     credential_service: &'static str,
     #[cfg(test)]
-    test_vault: Option<std::sync::Mutex<BTreeMap<Uuid, Arc<keyring::Entry>>>>,
+    test_vault: Option<Arc<std::sync::Mutex<BTreeMap<(String, Uuid), Arc<keyring::Entry>>>>>,
 }
 
 impl Store {
@@ -146,101 +237,233 @@ impl Store {
         store
     }
 
+    #[cfg(test)]
+    fn toggle(&self, agent: Agent, enabled: bool) -> EditResult<SaveResult> {
+        let revision = self
+            .list()?
+            .into_iter()
+            .find(|item| item.profile.agent == agent)
+            .map(|item| item.revision);
+        self.set_enabled(agent, enabled, revision)
+    }
+
+    pub fn local() -> ConfigResult<Self> {
+        Ok(Self::new(profile_directory()?, "anew.agents"))
+    }
+
     /// Lists saved records without opening the credential vault.
     pub fn list(&self) -> ConfigResult<Vec<SavedProfile>> {
         Ok(self.load()?.agents)
     }
 
-    /// Resolves the fixed Agent's credentials before requesting its model catalog.
+    fn verify_revision(&self, agent: Agent, revision: Option<Uuid>) -> EditResult<()> {
+        let file = self.load()?;
+        check_revision(file.index(agent).map(|index| &file.agents[index]), revision)?;
+        Ok(())
+    }
+
+    /// Resolves the exact editor snapshot without opening the system credential vault.
+    fn prepare_fetch(
+        &self,
+        agent: Agent,
+        base_url: &str,
+        changes: KeyChanges,
+        revision: Option<Uuid>,
+    ) -> EditResult<PreparedFetch> {
+        let upstream = provider_url(base_url)?;
+        if upstream.as_str().len() > MAX_URL_BYTES {
+            return Err("Base URL 最多 2048 字节".into());
+        }
+        let file = self.load()?;
+        let previous = file.index(agent).map(|index| &file.agents[index]);
+        check_revision(previous, revision)?;
+        let (retained, added) = key_changes(previous, &upstream, changes)?;
+        Ok(PreparedFetch {
+            agent,
+            upstream: upstream.to_string(),
+            key_scope: file.key_scope,
+            retained,
+            added,
+        })
+    }
+
     pub fn fetch(
         &self,
         agent: Agent,
         base_url: &str,
         changes: KeyChanges,
+        revision: Option<Uuid>,
+        deadline: Instant,
     ) -> EditResult<FetchResult> {
-        let endpoint = model_url(base_url)?;
-        let (retained_keys, added) = {
-            let _guard = self.lock()?;
-            let file = self.load()?;
-            let previous = file.index(agent).map(|index| &file.agents[index]);
-            let (retained, added) = key_changes(previous, &endpoint, changes)?;
-            (self.read_keys(&retained), added)
-        };
-        validate_key_values(&retained_keys, &added)?;
-        let keys = retained_keys
+        let fetch = self.prepare_fetch(agent, base_url, changes, revision)?;
+        let retained = read_keys(&fetch.retained, |id| {
+            self.credential(
+                fetch.key_scope.as_deref().ok_or("密钥不属于当前配置目录")?,
+                id,
+            )
+        });
+        let result = fetch.run_with_keys(retained, deadline);
+        self.verify_revision(agent, revision)?;
+        result
+    }
+
+    #[cfg(test)]
+    fn fetch_current(
+        &self,
+        agent: Agent,
+        base_url: &str,
+        changes: KeyChanges,
+        deadline: Instant,
+    ) -> EditResult<FetchResult> {
+        let revision = self
+            .list()?
             .into_iter()
-            .chain(added.into_iter().map(|key| (key.id, Ok(key.secret))));
-        Ok(fetch_models(agent, &endpoint, keys))
+            .find(|saved| saved.profile.agent == agent)
+            .map(|saved| saved.revision);
+        self.fetch(agent, base_url, changes, revision, deadline)
     }
 
     /// Saves one Agent and publishes references before deleting removed credentials.
-    pub fn save(&self, mut profile: Profile, changes: KeyChanges) -> EditResult<SaveResult> {
-        let url = model_url(&profile.base_url)?;
-        profile.base_url = url
-            .as_str()
-            .strip_suffix("/models")
-            .expect("constructed models URL")
-            .to_owned();
+    pub fn save(
+        &self,
+        mut profile: Profile,
+        changes: KeyChanges,
+        revision: Option<Uuid>,
+    ) -> EditResult<SaveResult> {
+        let upstream = provider_url(&profile.base_url)?;
+        profile.base_url = upstream.to_string();
         profile.name = profile.name.trim().to_owned();
-        if profile.name.is_empty() {
-            return Err("请输入名称".into());
-        }
-        validate_selection(&profile)?;
+        validate_profile(&profile)?;
+        profile.keep_selected_models();
+        validate_edit(&profile)?;
         let _guard = self.lock()?;
         let mut file = self.load()?;
+        let scope = self.key_scope()?;
         let index = file.index(profile.agent);
         let previous = index.map(|index| &file.agents[index]);
-        let (mut key_ids, added) = key_changes(previous, &url, changes)?;
+        check_revision(previous, revision)?;
+        let (mut key_ids, added) = key_changes(previous, &upstream, changes)?;
         if !added.is_empty() {
-            validate_key_values(&self.read_keys(&key_ids), &added)?;
+            validate_key_values(
+                &read_keys(&key_ids, |id| self.credential(&scope, id)),
+                &added,
+                true,
+            )?;
         }
+        let mut journal = self.pending_for_scope(&scope)?;
+        journal.check_snapshot(&file)?;
         if let Some(old) = previous
             .filter(|old| old.profile == profile && old.key_ids == key_ids && added.is_empty())
         {
             return Ok(SaveResult {
                 saved: old.clone(),
                 warning: None,
+                cleanup_pending: !journal.is_empty(),
             });
         }
+        let path = self.config_path();
+        check_config_path(&path)?;
+        check_writable(&path).map_err(config_write_error)?;
         let enabled = previous.is_some_and(|old| old.enabled);
-        let created = self.stage_credentials(added)?;
-        key_ids.extend(&created);
+        let retired: Vec<_> = previous
+            .into_iter()
+            .flat_map(|old| old.key_ids.iter().copied())
+            .filter(|id| !key_ids.contains(id))
+            .collect();
+        let created: Vec<_> = added
+            .into_iter()
+            .map(|key| (Uuid::new_v4(), key.secret))
+            .collect();
+        if !created.is_empty() || !retired.is_empty() {
+            // A durable empty configuration distinguishes a first save from a missing snapshot.
+            if !file.present && self.persist(&file)?.is_some() {
+                return Err("无法确认初始配置已落盘，未写入凭据".into());
+            }
+            sync_directory_ancestry(&self.directory).map_err(config_write_error)?;
+            journal.pending.extend(retired);
+            journal.pending.extend(created.iter().map(|(id, _)| *id));
+            self.write_journal(&scope, &journal)?;
+            for (id, secret) in created {
+                self.credential(&scope, id)?
+                    .set_secret(secret.as_bytes())
+                    .map_err(|_| "无法写入系统凭据库")?;
+                key_ids.push(id);
+            }
+        }
         let saved = SavedProfile {
             profile,
             key_ids,
             enabled,
             needs_restart: true,
+            revision: Uuid::new_v4(),
         };
-        let old = match index {
-            Some(index) => Some(std::mem::replace(&mut file.agents[index], saved.clone())),
-            None => {
-                file.agents.push(saved.clone());
-                None
-            }
-        };
-        if self.persist(&file).is_err() {
-            return Err(self
-                .cleanup_failed_save(&created, "无法保存 Agent 配置")
-                .into());
+        if let Some(index) = index {
+            file.agents[index] = saved.clone();
+        } else {
+            file.agents.push(saved.clone());
         }
-        let removed = old
-            .into_iter()
-            .flat_map(|old| old.key_ids)
-            .filter(|id| !saved.key_ids.contains(id));
-        let warning = self.remove_credentials(removed).err();
-        Ok(SaveResult { saved, warning })
+        file.key_scope = Some(scope);
+        let warning = self.persist(&file)?.map(str::to_owned);
+        Ok(SaveResult {
+            saved,
+            cleanup_pending: warning.is_none() && !journal.is_empty(),
+            warning,
+        })
     }
 
-    /// Updates only availability and never starts or stops the target application.
-    pub fn set_enabled(&self, agent: Agent, enabled: bool) -> ConfigResult<SavedProfile> {
+    /// Updates availability and marks an actual change as pending application.
+    pub fn set_enabled(
+        &self,
+        agent: Agent,
+        enabled: bool,
+        revision: Option<Uuid>,
+    ) -> EditResult<SaveResult> {
         let _guard = self.lock()?;
         let mut file = self.load()?;
         let index = file.index(agent).ok_or("请先保存 Agent 配置")?;
-        if file.agents[index].enabled != enabled {
-            file.agents[index].enabled = enabled;
-            self.persist(&file).map_err(|_| "无法保存 Agent 启用状态")?;
+        check_revision(Some(&file.agents[index]), revision)?;
+        let scope = self.key_scope()?;
+        let journal = self.pending_for_scope(&scope)?;
+        let item = &mut file.agents[index];
+        if enabled {
+            self.check_available_keys(&scope, &item.key_ids)?;
         }
-        Ok(file.agents.swap_remove(index))
+        let warning = if item.enabled != enabled {
+            item.enabled = enabled;
+            item.needs_restart = true;
+            item.revision = Uuid::new_v4();
+            self.persist(&file)?.map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(SaveResult {
+            saved: file.agents.swap_remove(index),
+            cleanup_pending: warning.is_none() && !journal.is_empty(),
+            warning,
+        })
+    }
+
+    fn check_available_keys(&self, scope: &str, ids: &[Uuid]) -> ConfigResult<()> {
+        if ids.is_empty() {
+            return Err("请先保存当前目录的 API 密钥");
+        }
+        let mut unavailable = false;
+        for &id in ids {
+            match self.credential(scope, id)?.get_secret() {
+                Ok(secret)
+                    if std::str::from_utf8(&secret).is_ok_and(|value| valid_key(value.trim())) =>
+                {
+                    return Ok(());
+                }
+                Err(keyring::Error::NoEntry) => {}
+                _ => unavailable = true,
+            }
+        }
+        Err(if unavailable {
+            "无法读取或验证系统凭据，请检查凭据库"
+        } else {
+            "已保存的密钥不在系统凭据库中，请重新输入"
+        })
     }
 
     /// Serializes read-modify-write and credential staging across panel instances.
@@ -258,63 +481,182 @@ impl Store {
         Ok(file)
     }
 
-    /// Writes each new secret to its own system credential without changing live entries.
-    fn stage_credentials(&self, added: Vec<KeyInput>) -> ConfigResult<Vec<Uuid>> {
-        let mut created = Vec::new();
-        for key in added {
-            let id = Uuid::new_v4();
-            let result = self.credential(id).and_then(|entry| {
-                entry
-                    .set_secret(key.secret.as_bytes())
-                    .map_err(|_| "无法写入系统凭据库")
-            });
-            if let Err(error) = result {
-                return Err(self.cleanup_failed_save(&created, error));
-            }
-            created.push(id);
-        }
-        Ok(created)
+    /// Namespaces vault entries by the canonical directory, not a value copied with the JSON.
+    fn key_scope(&self) -> ConfigResult<String> {
+        let path = self
+            .directory
+            .canonicalize()
+            .map_err(|_| "无法解析配置目录")?;
+        #[cfg(windows)]
+        let digest = {
+            use std::os::windows::ffi::OsStrExt;
+            let bytes: Vec<_> = path
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            ring::digest::digest(&ring::digest::SHA256, &bytes)
+        };
+        #[cfg(not(windows))]
+        let digest =
+            ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
+        let hex = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(format!("{}.v2.{hex}", self.credential_service))
     }
 
-    /// Rolls back only newly staged credentials when the profile was not published.
-    fn cleanup_failed_save(&self, created: &[Uuid], error: &'static str) -> &'static str {
-        match self.remove_credentials(created.iter().copied()) {
-            Ok(()) => error,
-            Err(_) => "配置未保存，未能清理本次新增的系统凭据",
+    fn journal_path(&self) -> PathBuf {
+        self.directory.join("agents-credentials.json")
+    }
+
+    fn pending_for_scope(&self, scope: &str) -> ConfigResult<CredentialJournal> {
+        let path = self.journal_path();
+        check_config_path(&path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(CredentialJournal::default());
+            }
+            Err(_) => return Err("无法读取凭据事务记录"),
+        };
+        let journal: CredentialJournal = serde_json::from_reader(BufReader::new(file))
+            .map_err(|_| "凭据事务记录损坏，未改动系统凭据")?;
+        Ok(if journal.key_scope == scope {
+            journal
+        } else {
+            CredentialJournal::default()
+        })
+    }
+
+    fn write_journal(&self, scope: &str, journal: &CredentialJournal) -> ConfigResult<()> {
+        let path = self.journal_path();
+        check_config_path(&path)?;
+        let journal = CredentialJournal {
+            key_scope: scope.to_owned(),
+            pending: journal.pending.clone(),
+        };
+        match self.write_config(&journal, &path) {
+            Ok(None) => Ok(()),
+            _ => Err("无法确认凭据事务记录已落盘，未继续改动系统凭据"),
         }
+    }
+
+    /// Retry only against a known durable snapshot, in a bounded worker process.
+    pub fn recover(&self) -> ConfigResult<()> {
+        if !self
+            .journal_path()
+            .try_exists()
+            .map_err(|_| "无法检查凭据事务记录")?
+        {
+            return Ok(());
+        }
+        let _guard = self.lock()?;
+        let scope = self.key_scope()?;
+        let mut journal = self.pending_for_scope(&scope)?;
+        if journal.is_empty() {
+            return Ok(());
+        }
+        let file = self.load()?;
+        journal.check_snapshot(&file)?;
+        confirm_snapshot(&self.config_path()).map_err(|_| "无法确认配置已落盘，未清理系统凭据")?;
+        let live: BTreeSet<_> = file
+            .agents
+            .iter()
+            .flat_map(|item| item.key_ids.iter().copied())
+            .collect();
+        journal
+            .pending
+            .retain(|&id| !live.contains(&id) && self.delete_key(&scope, id).is_err());
+        self.write_journal(&scope, &journal)?;
+        if !journal.is_empty() {
+            return Err("未能清理部分系统凭据，事务记录已保留");
+        }
+        Ok(())
+    }
+
+    fn delete_key(&self, scope: &str, id: Uuid) -> ConfigResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(test)]
+            if self.test_vault.is_some() {
+                return delete_entry(self.credential(scope, id)?);
+            }
+            delete_macos_key(scope, id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        delete_entry(self.credential(scope, id)?)
     }
 
     /// Loads the complete JSON file; only a genuinely missing file is empty.
     fn load(&self) -> ConfigResult<ConfigFile> {
-        let file = match File::open(self.config_path()) {
+        let path = self.config_path();
+        check_config_path(&path)?;
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(ConfigFile::default());
             }
             Err(_) => return Err("无法读取 Agent 配置"),
         };
-        let config: ConfigFile =
+        let mut config: ConfigFile =
             serde_json::from_reader(BufReader::new(file)).map_err(|_| "Agent 配置格式不正确")?;
-        let agents: BTreeSet<_> = config
-            .agents
-            .iter()
-            .map(|saved| saved.profile.agent)
-            .collect();
-        if agents.len() != config.agents.len() {
-            return Err("Agent 配置包含重复的 Agent");
+        config.present = true;
+        let mut agents = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let scope_matches = match &config.key_scope {
+            Some(scope) => self.key_scope()? == *scope,
+            None => false,
+        };
+        for saved in &mut config.agents {
+            if !agents.insert(saved.profile.agent) {
+                return Err("Agent 配置包含重复的 Agent");
+            }
+            if saved.key_ids.iter().any(|id| !keys.insert(*id)) {
+                return Err("Agent 配置包含重复的密钥引用");
+            }
+            // Legacy versions saved the whole catalog. Only selected metadata is configuration.
+            saved.profile.keep_selected_models();
+            validate_profile(&saved.profile)?;
+            if !scope_matches {
+                saved.key_ids.clear();
+                // Never show an imported provider as usable without its local credentials.
+                saved.needs_restart |= saved.enabled;
+                saved.enabled = false;
+            }
+        }
+        if !scope_matches {
+            config.key_scope = None;
         }
         Ok(config)
     }
 
-    /// Atomically replaces both Agents' settings after writing and flushing the full document.
-    fn persist(&self, config: &ConfigFile) -> io::Result<()> {
+    /// Publishes the replacement. Only an error before publication permits key rollback.
+    fn persist(&self, config: &ConfigFile) -> ConfigResult<Option<&'static str>> {
+        let path = self.config_path();
+        check_config_path(&path)?;
+        self.write_config(config, &path).map_err(config_write_error)
+    }
+
+    fn write_config(
+        &self,
+        config: &impl Serialize,
+        path: &std::path::Path,
+    ) -> io::Result<Option<&'static str>> {
         use io::Write;
+        check_writable(path)?;
+        #[cfg(not(windows))]
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        #[cfg(windows)]
+        let mut file = tempfile::Builder::new().make_in(&self.directory, |path| {
+            OpenOptions::new().write(true).create_new(true).open(path)
+        })?;
         serde_json::to_writer_pretty(file.as_file_mut(), config)?;
         file.as_file_mut().write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(self.config_path())?;
-        Ok(())
+        publish_config(file, path)
     }
 
     /// Resolves the single file shared by both Agent records.
@@ -323,72 +665,224 @@ impl Store {
     }
 
     /// Opens exactly one OS-owned API key by its public, opaque reference.
-    fn credential(&self, id: Uuid) -> ConfigResult<Arc<keyring::Entry>> {
+    fn credential(&self, scope: &str, id: Uuid) -> ConfigResult<Arc<keyring::Entry>> {
         #[cfg(test)]
         if let Some(vault) = &self.test_vault {
-            return Ok(Arc::clone(vault.lock().unwrap().entry(id).or_insert_with(
-                || {
-                    let item = keyring::mock::default_credential_builder()
-                        .build(None, self.credential_service, &id.to_string())
-                        .unwrap();
-                    Arc::new(keyring::Entry::new_with_credential(item))
-                },
-            )));
+            return Ok(Arc::clone(
+                vault
+                    .lock()
+                    .unwrap()
+                    .entry((scope.to_owned(), id))
+                    .or_insert_with(|| {
+                        let item = keyring::mock::default_credential_builder()
+                            .build(None, scope, &id.to_string())
+                            .unwrap();
+                        Arc::new(keyring::Entry::new_with_credential(item))
+                    }),
+            ));
         }
-        keyring::Entry::new(self.credential_service, &id.to_string())
-            .map(Arc::new)
-            .map_err(|_| "无法访问系统凭据库")
+        os_credential(scope, id)
     }
 
-    /// Resolves retained references once so validation and fetching use the same values.
-    fn read_keys(&self, ids: &[Uuid]) -> Vec<(Uuid, ConfigResult<String>)> {
-        ids.iter().map(|&id| (id, self.read_key(id))).collect()
-    }
-
-    /// Reads only the selected key, keeping retrieval failures scoped to that row.
+    #[cfg(test)]
     fn read_key(&self, id: Uuid) -> ConfigResult<String> {
-        let bytes = self
-            .credential(id)?
-            .get_secret()
-            .map_err(|_| "无法读取已保存的密钥")?;
-        String::from_utf8(bytes).map_err(|_| "系统凭据格式不正确")
-    }
-
-    /// Attempts cleanup of every unreferenced key, even if one removal fails.
-    fn remove_credentials(&self, ids: impl IntoIterator<Item = Uuid>) -> ConfigResult<()> {
-        let mut result = Ok(());
-        for id in ids {
-            let removed = self
-                .credential(id)
-                .and_then(|entry| match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(_) => Err("未能清理旧的系统凭据"),
-                });
-            if removed.is_err() {
-                result = removed;
-            }
-        }
-        result
+        read_secret(self.credential(&self.key_scope()?, id)?)
     }
 }
 
-/// Resolves an edit against its own profile and origin before any credential access.
+fn os_credential(scope: &str, id: Uuid) -> ConfigResult<Arc<keyring::Entry>> {
+    keyring::Entry::new(scope, &id.to_string())
+        .map(Arc::new)
+        .map_err(|_| "无法访问系统凭据库")
+}
+
+fn read_secret(entry: Arc<keyring::Entry>) -> ConfigResult<String> {
+    let bytes = entry.get_secret().map_err(|_| "无法读取已保存的密钥")?;
+    let value = String::from_utf8(bytes).map_err(|_| "系统凭据格式不正确")?;
+    if !valid_key(value.trim()) {
+        return Err("系统凭据格式不正确");
+    }
+    Ok(value)
+}
+
+fn read_keys(
+    ids: &[Uuid],
+    mut entry: impl FnMut(Uuid) -> ConfigResult<Arc<keyring::Entry>>,
+) -> Vec<(Uuid, ConfigResult<String>)> {
+    ids.iter()
+        .map(|&id| (id, entry(id).and_then(read_secret)))
+        .collect()
+}
+
+fn config_write_error(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => "无法保存 Agent 配置：文件或目录没有写入权限",
+        _ => "无法写入本地 Agent 配置文件",
+    }
+}
+
+fn check_writable(path: &std::path::Path) -> io::Result<()> {
+    // An atomic replacement could overwrite a read-only file if the directory is writable.
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) if file.metadata()?.permissions().readonly() => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn delete_entry(entry: Arc<keyring::Entry>) -> ConfigResult<()> {
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("未能清理系统凭据"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn delete_macos_key(scope: &str, id: Uuid) -> ConfigResult<()> {
+    use core_foundation::base::TCFType;
+    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+    use security_framework_sys::keychain_item::SecKeychainItemDelete;
+
+    const ITEM_NOT_FOUND: i32 = -25300;
+    let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)
+        .map_err(|_| "无法访问系统凭据库")?;
+    match keychain.find_generic_password(scope, &id.to_string()) {
+        Ok((password, item)) => {
+            drop(password);
+            // Read the OSStatus that keyring's deletion wrapper discards. The item owns the reference.
+            match unsafe { SecKeychainItemDelete(item.as_concrete_TypeRef()) } {
+                0 | ITEM_NOT_FOUND => Ok(()),
+                _ => Err("未能清理系统凭据"),
+            }
+        }
+        Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+        Err(_) => Err("未能清理系统凭据"),
+    }
+}
+
+fn confirm_snapshot(path: &std::path::Path) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    #[cfg(windows)]
+    return file.sync_all();
+    #[cfg(not(windows))]
+    sync_replacement(
+        &File::open(path.parent().expect("configuration parent"))?,
+        &file,
+    )
+}
+
+fn sync_directory_ancestry(path: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    for directory in path.canonicalize()?.ancestors().skip(1) {
+        sync_directory(&File::open(directory)?)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    Ok(())
+}
+
+fn check_config_path(path: &std::path::Path) -> ConfigResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err("Agent 配置文件不能是符号链接"),
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err("Agent 配置必须是普通文件"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("无法检查 Agent 配置文件"),
+    }
+}
+
+#[cfg(not(windows))]
+fn publish_config(
+    file: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> io::Result<Option<&'static str>> {
+    let directory = File::open(path.parent().expect("config file has a parent"))?;
+    let file = file.persist(path)?;
+    // A failed sync cannot undo a visible rename. Keep both sets of keys if durability is unknown.
+    Ok(sync_replacement(&directory, &file)
+        .err()
+        .map(|_| "未能确认配置已落盘，旧密钥未清理"))
+}
+
+#[cfg(target_os = "macos")]
+fn sync_replacement(directory: &File, file: &File) -> io::Result<()> {
+    // Drain directory metadata first, then flush the volume's hardware cache via the new file.
+    sync_directory(directory)?;
+    file.sync_all()
+}
+
+#[cfg(target_os = "macos")]
+fn sync_directory(directory: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: directory owns the descriptor until fsync returns.
+    if unsafe { libc::fsync(directory.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn sync_replacement(directory: &File, _file: &File) -> io::Result<()> {
+    directory.sync_all()
+}
+
+#[cfg(windows)]
+fn publish_config(
+    file: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> io::Result<Option<&'static str>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let wide = |path: &std::path::Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let parent = path
+        .parent()
+        .expect("configuration parent")
+        .canonicalize()?;
+    let from = wide(&parent.join(file.path().file_name().expect("temporary filename")));
+    let to = wide(&parent.join(path.file_name().expect("configuration filename")));
+    // The names are NUL-terminated and the temporary file is on the same volume as the destination.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(None)
+}
+
+/// Resolves an edit against its own Agent and full provider URL before any credential access.
 fn key_changes(
     previous: Option<&SavedProfile>,
-    endpoint: &Url,
+    upstream: &Url,
     changes: KeyChanges,
 ) -> ConfigResult<(Vec<Uuid>, Vec<KeyInput>)> {
     let reusable = previous
-        .map(|profile| {
-            model_url(&profile.profile.base_url).map(|url| url.origin() == endpoint.origin())
-        })
-        .transpose()?
-        .unwrap_or(false);
+        .and_then(|profile| provider_url(&profile.profile.base_url).ok())
+        .is_some_and(|saved| saved == *upstream);
     let known = previous
         .filter(|_| reusable)
         .map(|profile| profile.key_ids.as_slice())
         .unwrap_or_default();
     let removals: BTreeSet<_> = changes.remove.into_iter().collect();
+    if changes.add.len() > MAX_KEYS || removals.len() > MAX_KEYS {
+        return Err("每个 Agent 最多保存 16 把密钥");
+    }
     if removals.iter().any(|id| !known.contains(id)) {
         return Err("密钥列表已变化，请重新加载配置");
     }
@@ -401,13 +895,13 @@ fn key_changes(
     let mut added = Vec::new();
     for mut key in changes.add {
         key.secret = key.secret.trim().to_owned();
-        if !ids.insert(key.id)
-            || key.secret.is_empty()
-            || !key.secret.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err("密钥行重复，或密钥为空、包含空白字符");
+        if !ids.insert(key.id) || !valid_key(&key.secret) {
+            return Err("密钥行重复，或密钥为空、过长、包含空白字符");
         }
         added.push(key);
+    }
+    if retained.len() + added.len() > MAX_KEYS {
+        return Err("每个 Agent 最多保存 16 把密钥");
     }
     if retained.is_empty() && added.is_empty() {
         return Err("请添加至少一把密钥");
@@ -415,25 +909,34 @@ fn key_changes(
     Ok((retained, added))
 }
 
-/// Rejects equal normalized values before any upstream requests or credential writes.
+fn valid_key(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret.len() <= MAX_KEY_BYTES
+        && secret.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Save requires all retained keys to be readable when checking a new key for duplicates.
+/// Fetch can report an unreadable key on its own row and still try the other keys.
 fn validate_key_values(
     retained: &[(Uuid, ConfigResult<String>)],
     added: &[KeyInput],
+    saving: bool,
 ) -> EditResult<()> {
     let mut seen = BTreeSet::new();
     for (id, secret) in retained {
         match secret {
             Ok(secret) if !seen.insert(secret.trim()) => {
                 return Err(EditError {
-                    error: "这把密钥已存在",
+                    error: "这把密钥已存在".into(),
                     key: Some(*id),
+                    conflict: false,
                 });
             }
-            // Without the retained value, uniqueness of new keys cannot be established.
-            Err(error) if !added.is_empty() => {
+            Err(error) if saving => {
                 return Err(EditError {
-                    error,
+                    error: (*error).into(),
                     key: Some(*id),
+                    conflict: false,
                 });
             }
             _ => {}
@@ -442,8 +945,9 @@ fn validate_key_values(
     for key in added {
         if !seen.insert(key.secret.as_str()) {
             return Err(EditError {
-                error: "这把密钥已存在",
+                error: "这把密钥已存在".into(),
                 key: Some(key.id),
+                conflict: false,
             });
         }
     }
@@ -462,8 +966,13 @@ pub fn profile_directory() -> ConfigResult<PathBuf> {
     Ok(dirs.home_dir().join(".config").join("anew"))
 }
 
-/// Verifies that each chosen model belongs to this catalog and has a valid override.
-fn validate_selection(profile: &Profile) -> ConfigResult<()> {
+/// Validate stored structure separately from limits on new edits. Older legitimate
+/// selections remain editable without weakening the rules for a new save.
+fn validate_profile(profile: &Profile) -> ConfigResult<()> {
+    if profile.name.trim().is_empty() {
+        return Err("请输入名称");
+    }
+    provider_url(&profile.base_url)?;
     let catalog: BTreeSet<_> = profile.models.iter().map(|model| &model.id).collect();
     if catalog.len() != profile.models.len() || catalog.iter().any(|id| id.trim().is_empty()) {
         return Err("模型列表包含重复或无效的 ID");
@@ -480,9 +989,40 @@ fn validate_selection(profile: &Profile) -> ConfigResult<()> {
     Ok(())
 }
 
+fn validate_edit(profile: &Profile) -> ConfigResult<()> {
+    if profile.name.len() > MAX_NAME_BYTES {
+        return Err("名称最多 256 字节");
+    }
+    if profile.base_url.len() > MAX_URL_BYTES {
+        return Err("Base URL 最多 2048 字节");
+    }
+    if profile.selected.len() > MAX_SELECTED {
+        return Err("每个 Agent 最多选择 64 个模型，请取消多余选择");
+    }
+    if profile.models.iter().any(|model| !valid_model(model))
+        || profile
+            .selected
+            .iter()
+            .any(|row| row.context_override.is_some_and(|size| size > MAX_CONTEXT))
+    {
+        return Err("所选模型的元数据或上下文超过限制，请取消选择或调整上下文后重试");
+    }
+    Ok(())
+}
+
+fn valid_model(model: &Model) -> bool {
+    !model.id.trim().is_empty()
+        && model.id.len() <= MAX_MODEL_FIELD_BYTES
+        && !model.name.trim().is_empty()
+        && model.name.len() <= MAX_MODEL_FIELD_BYTES
+        && model
+            .upstream_context
+            .is_none_or(|size| size > 0 && size <= MAX_CONTEXT)
+}
+
 #[derive(Deserialize)]
 struct ModelPage {
-    data: Vec<UpstreamModel>,
+    data: Vec<serde_json::Value>,
     #[serde(default)]
     has_more: bool,
     last_id: Option<String>,
@@ -498,8 +1038,8 @@ struct UpstreamModel {
     max_input_tokens: Option<u64>,
 }
 
-/// Builds a models URL without ever placing credentials in the request URL.
-fn model_url(base_url: &str) -> ConfigResult<Url> {
+/// Defines the canonical provider identity shared by persistence and credential lookup.
+fn provider_url(base_url: &str) -> ConfigResult<Url> {
     let mut url = Url::parse(base_url.trim()).map_err(|_| "Base URL 无效")?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if (url.scheme() != "https" && !(url.scheme() == "http" && local))
@@ -512,34 +1052,63 @@ fn model_url(base_url: &str) -> ConfigResult<Url> {
         return Err("Base URL 必须使用 HTTPS（本机可用 HTTP），且不能包含凭据、查询参数或片段");
     }
     let path = url.path().trim_end_matches('/');
-    let path = if path.is_empty() {
-        "/v1/models".to_owned()
-    } else {
-        format!("{path}/models")
-    };
+    let path = if path.is_empty() { "/v1" } else { path }.to_owned();
     url.set_path(&path);
     Ok(url)
+}
+
+fn model_client(upstream: &Url) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false);
+    let local = matches!(
+        upstream.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]")
+    );
+    let config = if local { config.proxy(None) } else { config };
+    config.build().into()
 }
 
 /// Lists models with each key and merges successful results by their exact upstream ID.
 fn fetch_models(
     agent: Agent,
-    endpoint: &Url,
+    upstream: &Url,
     keys: impl IntoIterator<Item = (Uuid, ConfigResult<String>)>,
-) -> FetchResult {
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    deadline: Instant,
+) -> ConfigResult<FetchResult> {
+    let mut byte_budget = MAX_CATALOG_BYTES;
+    let client = model_client(upstream);
+    let mut endpoint = upstream.clone();
+    endpoint
+        .path_segments_mut()
+        .expect("validated provider URL")
+        .push("models");
     let mut models: BTreeMap<String, Model> = BTreeMap::new();
     let mut failures = Vec::new();
     let mut successful_keys = 0;
     for (key, secret) in keys {
-        match secret.and_then(|secret| fetch_for_key(&client, agent, endpoint, &secret)) {
-            Ok(available) => {
-                successful_keys += 1;
+        let available = secret.and_then(|secret| {
+            fetch_for_key(
+                &client,
+                agent,
+                &endpoint,
+                &secret,
+                deadline,
+                &mut byte_budget,
+            )
+        });
+        match available {
+            Err(CATALOG_LIMIT) => return Err(CATALOG_LIMIT),
+            Ok((available, invalid)) => {
+                if invalid > 0 {
+                    failures.push(KeyFailure {
+                        key,
+                        reason: format!("上游返回 {invalid} 条无效模型，目录不完整"),
+                    });
+                }
+                if invalid == 0 || !available.is_empty() {
+                    successful_keys += 1;
+                }
                 for model in available {
                     models
                         .entry(model.id.clone())
@@ -554,17 +1123,25 @@ fn fetch_models(
                             }
                         })
                         .or_insert(model);
+                    if models.len() > MAX_CATALOG_MODELS {
+                        return Err(CATALOG_LIMIT);
+                    }
                 }
             }
-            Err(reason) => failures.push(KeyFailure { key, reason }),
+            Err(reason) => failures.push(KeyFailure {
+                key,
+                reason: reason.into(),
+            }),
         }
     }
-    FetchResult {
+    Ok(FetchResult {
         models: models.into_values().collect(),
         failures,
         successful_keys,
-    }
+    })
 }
+
+const CATALOG_LIMIT: &str = "模型目录超过上限，请缩小供应商目录后再获取";
 
 /// Uses the selected Agent's standard authentication and follows Anthropic model pagination.
 fn fetch_for_key(
@@ -572,19 +1149,34 @@ fn fetch_for_key(
     agent: Agent,
     endpoint: &Url,
     key: &str,
-) -> ConfigResult<Vec<Model>> {
+    deadline: Instant,
+    byte_budget: &mut usize,
+) -> ConfigResult<(Vec<Model>, usize)> {
+    const TIMEOUT: &str = "获取模型超时";
     let mut url = endpoint.clone();
-    let mut models = Vec::new();
+    let mut models = BTreeMap::new();
     let mut cursors = BTreeSet::new();
+    let mut invalid = 0;
     for _ in 0..25 {
-        let request = client.get(url.as_str());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TIMEOUT);
+        }
+        let request = client
+            .get(url.as_str())
+            .config()
+            .timeout_global(Some(remaining.min(Duration::from_secs(15))))
+            .build();
         let request = match agent {
             Agent::Claude => request
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01"),
             Agent::Gpt => request.header("Authorization", format!("Bearer {key}")),
         };
-        let mut response = request.call().map_err(|_| "无法连接模型列表接口")?;
+        let mut response = request.call().map_err(|error| match error {
+            ureq::Error::Timeout(_) => TIMEOUT,
+            _ => "无法连接模型列表接口",
+        })?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 | 403 => "上游拒绝这把密钥",
@@ -592,16 +1184,34 @@ fn fetch_for_key(
                 _ => "上游模型列表请求失败",
             });
         }
-        let page: ModelPage = response
-            .body_mut()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_json()
-            .map_err(|_| "上游模型列表格式不正确")?;
-        for model in page.data {
-            if model.id.trim().is_empty() {
-                continue;
+        use io::Read;
+        let mut reader = response.body_mut().as_reader();
+        let mut body = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let count =
+                reader
+                    .read(&mut chunk)
+                    .map_err(|error| match ureq::Error::from(error) {
+                        ureq::Error::Timeout(_) => TIMEOUT,
+                        _ => "无法读取上游模型列表",
+                    })?;
+            if count == 0 {
+                break;
             }
+            *byte_budget = byte_budget.checked_sub(count).ok_or(CATALOG_LIMIT)?;
+            if body.len() + count > 4 * 1024 * 1024 {
+                return Err(CATALOG_LIMIT);
+            }
+            body.extend_from_slice(&chunk[..count]);
+        }
+        let page: ModelPage =
+            serde_json::from_slice(&body).map_err(|_| "上游模型列表格式不正确")?;
+        for row in page.data {
+            let Ok(model) = serde_json::from_value::<UpstreamModel>(row) else {
+                invalid += 1;
+                continue;
+            };
             let upstream_context = [
                 model.context_window,
                 model.context_length,
@@ -615,14 +1225,22 @@ fn fetch_for_key(
                 .or(model.name)
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| model.id.clone());
-            models.push(Model {
+            let row = Model {
                 id: model.id,
                 name,
                 upstream_context,
-            });
+            };
+            if !valid_model(&row) {
+                invalid += 1;
+                continue;
+            }
+            models.insert(row.id.clone(), row);
+            if models.len() > MAX_CATALOG_MODELS {
+                return Err(CATALOG_LIMIT);
+            }
         }
         if agent == Agent::Gpt || !page.has_more {
-            return Ok(models);
+            return Ok((models.into_values().collect(), invalid));
         }
         let cursor = page
             .last_id
@@ -682,7 +1300,8 @@ mod tests {
                     .unwrap();
             }
         });
-        let endpoint = model_url(&base).unwrap();
+        let endpoint = provider_url(&base).unwrap();
+        assert!(model_client(&endpoint).config().proxy().is_none());
         let rejected_id = Uuid::new_v4();
         let result = fetch_models(
             Agent::Gpt,
@@ -692,7 +1311,9 @@ mod tests {
                 (Uuid::new_v4(), Ok("second".into())),
                 (rejected_id, Ok("failure".into())),
             ],
-        );
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
         worker.join().unwrap();
         assert_eq!(result.models.len(), 2);
         assert_eq!(result.models[0].name, "Shared");
@@ -751,18 +1372,23 @@ mod tests {
                     .unwrap();
             }
         });
-        let endpoint = model_url(&base).unwrap();
+        let endpoint = provider_url(&base).unwrap();
+        assert!(model_client(&endpoint).config().proxy().is_none());
         let models = fetch_models(
             Agent::Claude,
             &endpoint,
             [(Uuid::new_v4(), Ok("demo".into()))],
+            Instant::now() + Duration::from_secs(5),
         )
+        .unwrap()
         .models;
         let failed = fetch_models(
             Agent::Claude,
             &endpoint,
             [(Uuid::new_v4(), Ok("bad".into()))],
-        );
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
         worker.join().unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].upstream_context, Some(200_000));
@@ -774,6 +1400,149 @@ mod tests {
                 .unwrap()
                 .contains("sensitive response")
         );
+    }
+
+    #[test]
+    fn limits_the_merged_catalog_across_keys() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let upstream = provider_url(&format!("http://{}", server.server_addr())).unwrap();
+        let worker = std::thread::spawn(move || {
+            for part in 0..2 {
+                let data: Vec<_> = (0..=(MAX_CATALOG_MODELS / 2))
+                    .map(|index| serde_json::json!({"id": format!("{part}-{index}")}))
+                    .collect();
+                let call = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                call.respond(Response::from_string(
+                    serde_json::json!({"data": data}).to_string(),
+                ))
+                .unwrap();
+            }
+        });
+        let result = fetch_models(
+            Agent::Gpt,
+            &upstream,
+            ["first", "second"].map(|key| (Uuid::new_v4(), Ok(key.into()))),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(CATALOG_LIMIT)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn limits_total_bytes_across_pages_before_merging() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let upstream = provider_url(&format!("http://{}", server.server_addr())).unwrap();
+        let worker = std::thread::spawn(move || {
+            for index in 0..3 {
+                let call = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let body = serde_json::json!({"data": [{"id":format!("{index}")}],
+                    "has_more":true,"last_id":format!("{index}"), "ignored":"x".repeat(3 * 1024 * 1024)});
+                let response = call.respond(Response::from_string(body.to_string()));
+                if index < 2 {
+                    response.unwrap();
+                }
+            }
+        });
+        let result = fetch_models(
+            Agent::Claude,
+            &upstream,
+            [(Uuid::new_v4(), Ok("key".into()))],
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert!(matches!(result, Err(CATALOG_LIMIT)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn largest_legal_selection_fits_the_same_save_request_budget() {
+        // Control characters expand to six bytes each in JSON, more than valid upstream labels usually need.
+        let mut profile = fixture_profile();
+        for index in 0..MAX_SELECTED {
+            let id = format!(
+                "{:02}{}",
+                index,
+                "\u{0001}".repeat(MAX_MODEL_FIELD_BYTES - 2)
+            );
+            profile.models.push(Model {
+                id: id.clone(),
+                name: "\u{0001}".repeat(MAX_MODEL_FIELD_BYTES),
+                upstream_context: Some(MAX_CONTEXT),
+            });
+            profile.selected.push(Selection {
+                id,
+                context_override: Some(MAX_CONTEXT),
+            });
+        }
+        let add: Vec<_> = (0..MAX_KEYS)
+            .map(|_| KeyInput {
+                id: Uuid::new_v4(),
+                secret: "\\".repeat(MAX_KEY_BYTES),
+            })
+            .collect();
+        assert!(validate_edit(&profile).is_ok());
+        let request =
+            serde_json::json!({"profile":profile, "keys":{"add":add}, "revision":Uuid::new_v4()});
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_REQUEST_BYTES);
+        profile.selected.push(Selection {
+            id: "excess".into(),
+            context_override: None,
+        });
+        assert!(validate_edit(&profile).is_err());
+    }
+
+    #[test]
+    fn shares_the_fetch_deadline_across_pages_and_keys() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let upstream = provider_url(&format!("http://{}", server.server_addr())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(Response::from_string(
+                    r#"{"data":[{"id":"first"}],"has_more":true,"last_id":"first"}"#,
+                ))
+                .unwrap();
+            let next = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.url(), "/v1/models?after_id=first");
+            assert!(
+                server
+                    .recv_timeout(Duration::from_millis(800))
+                    .unwrap()
+                    .is_none()
+            );
+            drop(next);
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let result = fetch_models(
+            Agent::Claude,
+            &upstream,
+            [
+                (Uuid::new_v4(), Ok("first".into())),
+                (Uuid::new_v4(), Ok("second".into())),
+            ],
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(result.successful_keys, 0);
+        assert_eq!(result.failures.len(), 2);
+        assert!(
+            result
+                .failures
+                .iter()
+                .all(|failure| failure.reason == "获取模型超时")
+        );
+        worker.join().unwrap();
     }
 
     /// Checks that a retained key keeps its identity after an earlier key is removed.
@@ -813,17 +1582,19 @@ mod tests {
                         })
                         .collect(),
                 },
+                None,
             )
             .unwrap()
             .saved;
         let result = store
-            .fetch(
+            .fetch_current(
                 Agent::Gpt,
                 &base_url,
                 KeyChanges {
                     remove: vec![saved.key_ids[0]],
                     add: vec![],
                 },
+                Instant::now() + Duration::from_secs(5),
             )
             .unwrap();
         worker.join().unwrap();
@@ -865,6 +1636,7 @@ mod tests {
                                     secret: secret.into(),
                                 }],
                             },
+                            None,
                         )
                         .unwrap();
                 });
@@ -885,7 +1657,9 @@ mod tests {
         );
         file.agents[claude].needs_restart = false;
         store.persist(&file).unwrap();
-        store.set_enabled(Agent::Claude, true).unwrap();
+        let toggled = store.toggle(Agent::Claude, true).unwrap().saved;
+        assert!(toggled.needs_restart);
+        assert_ne!(toggled.revision, file.agents[claude].revision);
         let before = fs::read(&config_path).unwrap();
         assert!(
             !before
@@ -893,16 +1667,27 @@ mod tests {
                 .any(|window| window == b"-fixture")
         );
         // A deliberately old timestamp distinguishes a skipped write from identical JSON.
-        File::open(&config_path)
+        OpenOptions::new()
+            .write(true)
+            .open(&config_path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
             .unwrap();
         let modified = fs::metadata(&config_path).unwrap().modified().unwrap();
         let saved = store
-            .save(make_profile(Agent::Claude), no_key_changes())
+            .save(
+                make_profile(Agent::Claude),
+                no_key_changes(),
+                Some(toggled.revision),
+            )
             .unwrap()
             .saved;
-        assert!(saved.enabled && !saved.needs_restart);
+        assert_eq!(saved.revision, toggled.revision);
+        assert_eq!(
+            store.toggle(Agent::Claude, true).unwrap().saved.revision,
+            toggled.revision
+        );
+        assert!(saved.enabled && saved.needs_restart);
         assert_eq!(
             fs::metadata(&config_path).unwrap().modified().unwrap(),
             modified
@@ -912,7 +1697,7 @@ mod tests {
         edited.name = "Changed provider".into();
         assert!(
             store
-                .save(edited, no_key_changes())
+                .save(edited, no_key_changes(), Some(toggled.revision))
                 .unwrap()
                 .saved
                 .needs_restart
@@ -927,11 +1712,437 @@ mod tests {
         assert!(store.list().is_err());
         assert!(
             store
-                .save(make_profile(Agent::Claude), no_key_changes())
+                .save(
+                    make_profile(Agent::Claude),
+                    no_key_changes(),
+                    Some(toggled.revision)
+                )
                 .is_err()
         );
-        assert!(store.set_enabled(Agent::Gpt, true).is_err());
+        assert!(store.toggle(Agent::Gpt, true).is_err());
         assert_eq!(fs::read(&config_path).unwrap(), damaged);
+    }
+
+    /// An atomic rename must not make a read-only profile writable by replacement.
+    #[test]
+    fn rejects_writes_to_read_only_config_and_keeps_existing_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::for_test(directory.path().to_owned());
+        let profile = Profile {
+            agent: Agent::Gpt,
+            name: "Provider".into(),
+            base_url: "https://fixture.invalid/v1".into(),
+            models: vec![],
+            selected: vec![],
+        };
+        let saved = store
+            .save(
+                profile.clone(),
+                KeyChanges {
+                    remove: vec![],
+                    add: vec![KeyInput {
+                        id: Uuid::new_v4(),
+                        secret: "original-test-key".into(),
+                    }],
+                },
+                None,
+            )
+            .unwrap()
+            .saved;
+        let path = store.config_path();
+        let original = fs::read(&path).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        let update = store.save(
+            profile,
+            KeyChanges {
+                remove: saved.key_ids.clone(),
+                add: vec![KeyInput {
+                    id: Uuid::new_v4(),
+                    secret: "replacement-test-key".into(),
+                }],
+            },
+            Some(saved.revision),
+        );
+        let toggle = store.toggle(Agent::Gpt, true);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        let message = "无法保存 Agent 配置：文件或目录没有写入权限";
+        assert!(matches!(update, Err(error) if error.error == message));
+        assert!(matches!(toggle, Err(error) if error.error == message));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            store.read_key(saved.key_ids[0]).unwrap(),
+            "original-test-key"
+        );
+        let vault = store.test_vault.as_ref().unwrap().lock().unwrap();
+        assert_eq!(
+            vault
+                .values()
+                .filter(|entry| entry.get_secret().is_ok())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_reused_credential_references_on_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::for_test(directory.path().to_owned());
+        let id = Uuid::new_v4();
+        let record = |agent, key_ids| {
+            serde_json::json!({
+                "profile": { "agent": agent, "name": "Fixture", "baseUrl": "https://fixture.invalid/v1",
+                    "models": [], "selected": [] },
+                "keyIds": key_ids, "enabled": false, "needsRestart": false
+            })
+        };
+        for agents in [
+            vec![record("claude", vec![id, id])],
+            vec![record("claude", vec![id]), record("gpt", vec![id])],
+        ] {
+            let file = serde_json::to_vec(&serde_json::json!({ "agents": agents })).unwrap();
+            fs::write(store.config_path(), &file).unwrap();
+            assert!(matches!(store.list(), Err("Agent 配置包含重复的密钥引用")));
+            assert!(store.toggle(Agent::Claude, true).is_err());
+            assert_eq!(fs::read(store.config_path()).unwrap(), file);
+        }
+    }
+
+    #[test]
+    fn copied_config_and_journal_cannot_touch_original_vault_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let original = Store::for_test(root.path().join("original"));
+        let mut copied = Store::for_test(root.path().join("copied"));
+        copied.test_vault = original.test_vault.clone();
+        let saved = original
+            .save(fixture_profile(), add_test_key("original-key"), None)
+            .unwrap()
+            .saved;
+        original
+            .write_journal(
+                &original.key_scope().unwrap(),
+                &CredentialJournal {
+                    pending: BTreeSet::from([saved.key_ids[0]]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fs::create_dir(&copied.directory).unwrap();
+        fs::copy(original.config_path(), copied.config_path()).unwrap();
+        fs::copy(original.journal_path(), copied.journal_path()).unwrap();
+        assert!(copied.list().unwrap()[0].key_ids.is_empty());
+        copied.recover().unwrap();
+        let new = copied
+            .save(
+                fixture_profile(),
+                add_test_key("copied-key"),
+                Some(saved.revision),
+            )
+            .unwrap()
+            .saved;
+        assert_eq!(copied.read_key(new.key_ids[0]).unwrap(), "copied-key");
+        assert!(copied.read_key(saved.key_ids[0]).is_err());
+        assert_eq!(original.read_key(saved.key_ids[0]).unwrap(), "original-key");
+    }
+
+    #[test]
+    fn recovery_uses_committed_references_at_both_crash_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let saved = store
+            .save(fixture_profile(), add_test_key("existing-key"), None)
+            .unwrap()
+            .saved;
+        let old = saved.key_ids[0];
+        let scope = store.key_scope().unwrap();
+        let future = Uuid::new_v4();
+        let mut reopened = Store::for_test(store.directory.clone());
+        reopened.test_vault = store.test_vault.clone();
+        let pending = CredentialJournal {
+            pending: BTreeSet::from([old, future]),
+            ..Default::default()
+        };
+        store.write_journal(&scope, &pending).unwrap();
+        store
+            .credential(&scope, future)
+            .unwrap()
+            .set_secret(b"staged-only")
+            .unwrap();
+        reopened.recover().unwrap();
+        assert!(store.read_key(old).is_ok());
+        assert!(store.read_key(future).is_err());
+        assert!(store.pending_for_scope(&scope).unwrap().is_empty());
+
+        store.write_journal(&scope, &pending).unwrap();
+        store
+            .credential(&scope, future)
+            .unwrap()
+            .set_secret(b"published")
+            .unwrap();
+        let mut file = store.load().unwrap();
+        file.agents[0].key_ids = vec![future];
+        assert!(store.persist(&file).unwrap().is_none());
+        reopened.recover().unwrap();
+        assert!(store.read_key(old).is_err());
+        assert_eq!(store.read_key(future).unwrap(), "published");
+        assert!(store.pending_for_scope(&scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_requires_a_snapshot_and_retries_after_it_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let first = store
+            .save(fixture_profile(), add_test_key("before"), None)
+            .unwrap()
+            .saved;
+        let old = first.key_ids[0];
+        let mut changes = add_test_key("after");
+        changes.remove.push(old);
+        let current = store
+            .save(first.profile, changes, Some(first.revision))
+            .unwrap()
+            .saved;
+        let spare = root.path().join("backup.json");
+        fs::rename(store.config_path(), &spare).unwrap();
+        assert!(matches!(store.recover(), Err(message) if message.contains("配置文件缺失")));
+        assert!(
+            store
+                .save(fixture_profile(), add_test_key("unrelated"), None)
+                .is_err()
+        );
+        assert!(!store.config_path().exists());
+        assert_eq!(store.read_key(old).unwrap(), "before");
+        assert_eq!(store.read_key(current.key_ids[0]).unwrap(), "after");
+        fs::rename(spare, store.config_path()).unwrap();
+        store.recover().unwrap();
+        assert!(store.read_key(old).is_err());
+        assert_eq!(store.read_key(current.key_ids[0]).unwrap(), "after");
+    }
+
+    #[test]
+    fn unavailable_vault_entry_blocks_enable_but_new_key_can_fetch() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let mut profile = fixture_profile();
+        profile.base_url = format!("http://{}", upstream.server_addr());
+        let saved = store
+            .save(profile, add_test_key("missing-key"), None)
+            .unwrap()
+            .saved;
+        let missing = saved.key_ids[0];
+        store
+            .delete_key(&store.key_scope().unwrap(), missing)
+            .unwrap();
+        let error = store
+            .set_enabled(Agent::Gpt, true, Some(saved.revision))
+            .err()
+            .unwrap();
+        assert!(error.error.contains("不在系统凭据库"));
+        assert!(!store.list().unwrap()[0].enabled);
+        let server = std::thread::spawn(move || {
+            let request = upstream
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert!(
+                request
+                    .headers()
+                    .iter()
+                    .any(|header| header.field.equiv("Authorization")
+                        && header.value.as_str() == "Bearer fresh-key")
+            );
+            request
+                .respond(Response::from_string(r#"{"data":[{"id":"working"}]}"#))
+                .unwrap();
+        });
+        let result = store
+            .fetch(
+                Agent::Gpt,
+                &saved.profile.base_url,
+                add_test_key("fresh-key"),
+                Some(saved.revision),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(result.models[0].id, "working");
+        assert_eq!(result.failures[0].key, missing);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_over_limit_selection_does_not_block_other_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let mut profile = fixture_profile();
+        for index in 0..600 {
+            let id = index.to_string();
+            profile.models.push(Model {
+                id: id.clone(),
+                name: id.clone(),
+                upstream_context: None,
+            });
+            if index <= MAX_SELECTED {
+                profile.selected.push(Selection {
+                    id,
+                    context_override: None,
+                });
+            }
+        }
+        let mut file = ConfigFile::default();
+        file.agents.push(SavedProfile {
+            profile,
+            key_ids: vec![],
+            enabled: false,
+            needs_restart: false,
+            revision: Uuid::nil(),
+        });
+        store.persist(&file).unwrap();
+        let mut claude = fixture_profile();
+        claude.agent = Agent::Claude;
+        store
+            .save(claude, add_test_key("other-agent"), None)
+            .unwrap();
+        let mut loaded = store.list().unwrap().remove(0);
+        assert_eq!(loaded.profile.models.len(), MAX_SELECTED + 1);
+        assert_eq!(loaded.profile.selected.len(), MAX_SELECTED + 1);
+        assert!(validate_edit(&loaded.profile).is_err());
+        loaded.profile.selected.pop();
+        let repaired = store
+            .save(
+                loaded.profile,
+                add_test_key("restored"),
+                Some(loaded.revision),
+            )
+            .unwrap()
+            .saved;
+        assert_eq!(repaired.profile.selected.len(), MAX_SELECTED);
+    }
+
+    #[test]
+    fn malformed_model_rows_are_reported_without_losing_valid_rows() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = provider_url(&format!("http://{}", upstream.server_addr())).unwrap();
+        let server = std::thread::spawn(move || {
+            for data in [r#"[{"id":"ok"}, {}, {"id":""}]"#, r#"[{"id":""}]"#, "[]"] {
+                let request = upstream
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                request
+                    .respond(Response::from_string(format!(r#"{{"data":{data}}}"#)))
+                    .unwrap();
+            }
+        });
+        let fetch = || {
+            fetch_models(
+                Agent::Gpt,
+                &base,
+                [(Uuid::new_v4(), Ok("fixture-key".into()))],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+        };
+        let partial = fetch();
+        assert_eq!(partial.models[0].id, "ok");
+        assert_eq!(partial.successful_keys, 1);
+        assert!(partial.failures[0].reason.contains("2 条无效模型"));
+        let invalid = fetch();
+        assert_eq!(invalid.successful_keys, 0);
+        assert_eq!(invalid.failures.len(), 1);
+        let empty = fetch();
+        assert_eq!(empty.successful_keys, 1);
+        assert!(empty.failures.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_rejects_a_stale_snapshot_without_resolving_any_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let saved = store
+            .save(fixture_profile(), add_test_key("original-key"), None)
+            .unwrap()
+            .saved;
+        store
+            .save(
+                fixture_profile(),
+                add_test_key("new-key"),
+                Some(saved.revision),
+            )
+            .unwrap();
+        let stale = store.prepare_fetch(
+            Agent::Gpt,
+            &saved.profile.base_url,
+            KeyChanges {
+                remove: vec![],
+                add: vec![],
+            },
+            Some(saved.revision),
+        );
+        assert!(matches!(stale, Err(error) if error.conflict));
+    }
+
+    #[test]
+    fn reload_rejects_invalid_selection_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let saved = store
+            .save(fixture_profile(), add_test_key("existing-key"), None)
+            .unwrap()
+            .saved;
+        let mut file = store.load().unwrap();
+        file.agents[0].profile.selected.push(Selection {
+            id: "missing".into(),
+            context_override: None,
+        });
+        store.persist(&file).unwrap();
+        let disk = fs::read(store.config_path()).unwrap();
+        assert!(matches!(store.list(), Err("所选模型或上下文大小无效")));
+        assert!(
+            store
+                .set_enabled(Agent::Gpt, true, Some(saved.revision))
+                .is_err()
+        );
+        assert_eq!(disk, fs::read(store.config_path()).unwrap());
+    }
+
+    fn fixture_profile() -> Profile {
+        Profile {
+            agent: Agent::Gpt,
+            name: "Test provider".into(),
+            base_url: "https://fixture.invalid/v1".into(),
+            models: vec![],
+            selected: vec![],
+        }
+    }
+
+    fn add_test_key(value: &str) -> KeyChanges {
+        KeyChanges {
+            remove: vec![],
+            add: vec![KeyInput {
+                id: Uuid::new_v4(),
+                secret: value.into(),
+            }],
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_linked_config_without_replacing_it_or_touching_its_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::for_test(directory.path().to_owned());
+        let target = directory.path().join("linked.json");
+        fs::write(&target, b"{\"agents\":[]}").unwrap();
+        std::os::unix::fs::symlink(&target, store.config_path()).unwrap();
+        assert!(matches!(store.list(), Err("Agent 配置文件不能是符号链接")));
+        assert!(store.persist(&ConfigFile::default()).is_err());
+        assert_eq!(fs::read_link(store.config_path()).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"{\"agents\":[]}");
     }
 
     /// Verifies that local profiles and credential-free views round-trip independently.
@@ -959,6 +2170,7 @@ mod tests {
                         })
                         .collect(),
                 },
+                None,
             )
             .unwrap()
             .saved;
@@ -987,11 +2199,13 @@ mod tests {
                     remove: vec![ids[0]],
                     add: vec![],
                 },
+                Some(saved.revision),
             )
             .unwrap()
             .saved;
         assert!(saved.needs_restart);
         assert_eq!(saved.key_ids, ids[1..]);
+        store.recover().unwrap();
         assert!(store.read_key(ids[0]).is_err());
         assert!(store.read_key(ids[1]).is_ok());
         assert_eq!(
@@ -1008,22 +2222,21 @@ mod tests {
                     invalid,
                     KeyChanges {
                         remove: vec![],
-                        add: vec![]
-                    }
+                        add: vec![],
+                    },
+                    Some(saved.revision),
                 )
                 .is_err()
         );
-        assert!(
-            store
-                .fetch(
-                    Agent::Claude,
-                    "https://other.invalid/v1",
-                    KeyChanges {
-                        remove: vec![],
-                        add: vec![]
-                    }
-                )
-                .is_err()
+        let wrong_provider = store.fetch_current(
+            Agent::Claude,
+            "https://demo.invalid/another-provider/v1",
+            KeyChanges {
+                remove: vec![],
+                add: vec![],
+            },
+            Instant::now() + Duration::from_secs(5),
         );
+        assert!(matches!(wrong_provider, Err(error) if error.error == "请添加至少一把密钥"));
     }
 }

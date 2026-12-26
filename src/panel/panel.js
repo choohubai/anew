@@ -9,11 +9,17 @@ const models = field('models');
 const sizes = [274_000, 512_000, 1_024_000];
 const number = new Intl.NumberFormat('zh-CN');
 let profiles = [];
+let limits;
 let current;
+let latest;
+let conflicted = false;
+const utf8 = new TextEncoder();
+let catalogProvider;
 let editingAgent;
 let loaded = false;
 let editButton;
 let catalog = [];
+let retainedModels = [];
 let selected = new Map();
 let removed = new Set();
 let busy = false;
@@ -34,13 +40,17 @@ function status(message, error = false) {
 
 /** Calls the Rust configuration boundary on the current loopback origin. */
 async function request(path, payload) {
-  const response = await fetch(path, payload === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  const data = payload === undefined ? undefined : JSON.stringify(payload);
+  if (data !== undefined && utf8.encode(data).length > limits.requestBytes) throw new Error('配置请求超过容量限制。');
+  const response = await fetch(path, data === undefined ? undefined : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: data,
   });
   const body = await response.json();
   if (!response.ok) {
     if (body.key) showKeyFailures([{ key: body.key, reason: body.error }]);
-    throw new Error(body.error || '配置请求失败');
+    const error = new Error(body.error || '配置请求失败');
+    error.conflict = response.status === 409 && body.conflict === true;
+    throw error;
   }
   return body;
 }
@@ -55,8 +65,15 @@ async function perform(action) {
   try {
     await action();
   } catch (error) {
-    if (dialog.open) status(error.message, true);
-    else homeStatus(error.message, true);
+    if (dialog.open) {
+      if (error.conflict) showConflict();
+      status(error.message, true);
+    } else {
+      if (error.conflict) {
+        try { profiles = await request('/api/profiles'); } catch { /* Keep the original conflict message. */ }
+      }
+      homeStatus(error.message, true);
+    }
   } finally {
     busy = false;
     field('fields').disabled = false;
@@ -82,10 +99,14 @@ function updateProfile(saved) {
 }
 
 /** Updates availability without changing configuration or restarting the app. */
-function handleAvailability(agent, enabled) {
+function handleAvailability(saved) {
   perform(async () => {
-    updateProfile(await request('/api/availability', { agent, enabled }));
-    homeStatus(enabled ? '已启用。' : '已禁用，配置仍保留。');
+    const { profile: { agent }, revision } = saved;
+    const enabled = !saved.enabled;
+    const result = await request('/api/availability', { agent, enabled, revision });
+    updateProfile(result.saved);
+    const message = enabled ? '已启用。' : '已禁用，配置仍保留。';
+    homeStatus(result.warning ? `${message}${result.warning}` : message);
   });
 }
 
@@ -100,20 +121,20 @@ function agentRow(id, title) {
   logo.alt = '';
   icon.append(logo);
   const details = element('div', undefined, 'agent-details');
-  details.append(element('h2', title), element('p', !loaded ? '配置未加载' : saved ? `已选 ${saved.profile.selected.length} 个模型` : '未配置'));
+  details.append(element('h2', title), element('p', !loaded ? '配置未加载' : saved ? `已选 ${saved.profile.selected.length} 个模型${saved.keyIds.length ? '' : ' · 请重新输入密钥'}` : '未配置'));
   const actions = element('div', undefined, 'agent-actions');
   const toggle = element('button', saved?.enabled ? '禁用' : '启用');
   toggle.type = 'button';
-  toggle.disabled = busy || !saved;
+  toggle.disabled = busy || !saved?.keyIds.length;
   toggle.setAttribute('aria-label', `${saved?.enabled ? '禁用' : '启用'} ${title}`);
-  if (!saved) toggle.title = '请先保存配置';
-  toggle.addEventListener('click', () => handleAvailability(id, !saved.enabled));
+  if (!saved?.keyIds.length) toggle.title = '请先保存 API 密钥';
+  toggle.addEventListener('click', () => handleAvailability(saved));
   const edit = element('button', '编辑');
   edit.type = 'button';
   edit.disabled = busy || !loaded;
   edit.dataset.edit = id;
   edit.setAttribute('aria-label', `编辑 ${title}`);
-  edit.addEventListener('click', () => handleOpen(id, title, saved));
+  edit.addEventListener('click', () => handleOpen(id, title));
   actions.append(toggle, edit);
   if (saved?.needsRestart) {
     const restart = element('button', '重启');
@@ -134,23 +155,83 @@ function renderProfiles() {
 }
 
 /** Opens the existing form for the Agent selected on the home page. */
-function handleOpen(id, title, saved) {
-  editingAgent = id;
-  editButton = id;
-  current = saved?.profile;
-  field('editor-title').textContent = `编辑 ${title}`;
-  nameInput.value = current?.name || '';
-  base.value = current?.baseUrl || '';
-  catalog = current?.models || [];
-  selected = new Map((current?.selected || []).map(({ id, contextOverride }) => [id, contextOverride]));
+function handleOpen(id, title) {
+  perform(async () => {
+    profiles = await request('/api/profiles');
+    editingAgent = id;
+    editButton = id;
+    field('editor-title').textContent = `编辑 ${title}`;
+    loadEditor(profiles.find(({ profile }) => profile.agent === id));
+    dialog.showModal();
+  });
+}
+
+function loadEditor(saved) {
+  current = saved;
+  const profile = saved?.profile;
+  nameInput.value = profile?.name || '';
+  base.value = profile?.baseUrl || '';
+  catalogProvider = providerAddress(base.value);
+  catalog = [];
+  retainedModels = profile?.models || [];
+  selected = new Map((profile?.selected || []).map(({ id, contextOverride }) => [id, contextOverride]));
   removed = new Set();
   keys.replaceChildren();
-  for (const [index, id] of (saved?.keyIds || []).entries()) addKey(id, index + 1);
-  if (!saved) addKey();
-  syncStoredKeys();
+  renderStoredKeys();
+  if (!saved?.keyIds.length) addKey();
+  base.setCustomValidity('');
+  clearConflict();
   status('');
   renderModels();
-  dialog.showModal();
+}
+
+function renderStoredKeys() {
+  for (const row of keys.querySelectorAll('[data-stored]')) row.remove();
+  for (const [index, id] of (current?.keyIds || []).entries()) {
+    if (!removed.has(id)) addKey(id, index + 1);
+  }
+  syncStoredKeys();
+}
+
+function showConflict() {
+  conflicted = true;
+  latest = undefined;
+  field('conflict').hidden = false;
+  field('conflict-summary').textContent = '请读取最新配置。当前草稿会保留，不会自动写入。';
+  field('use-latest').hidden = field('keep-draft').hidden = true;
+  field('save').disabled = field('fetch').disabled = true;
+}
+
+function clearConflict() {
+  conflicted = false;
+  latest = undefined;
+  field('conflict').hidden = true;
+  field('save').disabled = field('fetch').disabled = false;
+}
+
+function readLatest() {
+  perform(async () => {
+    profiles = await request('/api/profiles');
+    latest = profiles.find(({ profile }) => profile.agent === editingAgent) ?? null;
+    const profile = latest?.profile;
+    const rows = new Map((profile?.models || []).map(model => [model.id, model]));
+    const choices = (profile?.selected || []).map(({ id, contextOverride }) =>
+      `${rows.get(id)?.name ?? id} [${id}] · ${contextOverride == null ? '自动' : number.format(contextOverride) + ' tokens'}`);
+    field('conflict-summary').textContent = latest ?
+      `最新：${profile.name} · ${profile.baseUrl} · ${latest.keyIds.length} 把密钥 · ${choices.length ? choices.join('、') : '未选择模型'}。保留草稿会保留当前名称、地址和模型选择，并使用最新版的已保存密钥（仅地址相同）。` :
+      '最新：此 Agent 尚未配置。可保留当前草稿继续。';
+    field('use-latest').hidden = field('keep-draft').hidden = false;
+  });
+}
+
+function rebaseDraft() {
+  if (latest === undefined) return;
+  const sameProvider = latest && providerAddress(latest.profile.baseUrl) === catalogProvider;
+  removed = new Set(sameProvider ? latest.keyIds.filter(id => removed.has(id)) : []);
+  current = latest ?? undefined;
+  renderStoredKeys();
+  clearConflict();
+  status('已保留草稿并读取最新版。请核对模型和已保存密钥，再手动保存。');
 }
 
 /** Switches between the Agent list and the display-only proxy page. */
@@ -165,6 +246,10 @@ function handleMenu(proxy) {
 
 /** Adds a credential row with an identity that doesn't change when another row is removed. */
 function addKey(storedId, label) {
+  if (storedId === undefined && keys.querySelectorAll('input').length >= limits.keys) {
+    status(`每个 Agent 最多保存 ${limits.keys} 把密钥。`, true);
+    return;
+  }
   const row = element('div', undefined, 'key-row');
   row.dataset.key = storedId ?? crypto.randomUUID();
   if (storedId === undefined) {
@@ -189,12 +274,24 @@ function addKey(storedId, label) {
   keys.append(row);
 }
 
-/** Determines whether stored credentials belong to the form’s endpoint. */
-function canReuseKeys() {
-  return current && URL.canParse(base.value) && new URL(base.value).origin === new URL(current.baseUrl).origin;
+/** Mirrors the store's canonical provider URL, including the path. */
+function providerAddress(value) {
+  let url;
+  try { url = new URL(value.trim()); } catch { return null; }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) || !url.hostname ||
+      url.username || url.password || url.href.includes('?') || url.href.includes('#')) return null;
+  url.pathname = url.pathname.replace(/\/+$/, '') || '/v1';
+  return utf8.encode(url.href).length <= limits.urlBytes ? url.href : null;
 }
 
-/** Hides credentials from a different origin rather than implying they will be sent. */
+/** Determines whether stored credentials belong to the form’s provider. */
+function canReuseKeys() {
+  const upstream = providerAddress(base.value);
+  return !!current && upstream !== null && upstream === providerAddress(current.profile.baseUrl);
+}
+
+/** Hides credentials belonging to a different provider. */
 function syncStoredKeys() {
   const reusable = canReuseKeys();
   for (const row of keys.querySelectorAll('[data-stored]')) row.hidden = !reusable;
@@ -209,6 +306,16 @@ function keyChanges() {
       id: input.closest('.key-row').dataset.key, secret: input.value.trim(),
     })).filter(({ secret }) => secret),
   };
+}
+
+function checkedKeyChanges() {
+  const changes = keyChanges();
+  const retained = canReuseKeys() ? current.keyIds.length - changes.remove.length : 0;
+  if (retained + changes.add.length > limits.keys) throw new Error(`每个 Agent 最多保存 ${limits.keys} 把密钥。`);
+  if (changes.add.some(({ secret }) => utf8.encode(secret).length > limits.keyBytes)) {
+    throw new Error(`每把密钥最多 ${limits.keyBytes} 字节。`);
+  }
+  return changes;
 }
 
 /** Displays one selectable model and optionally its per-model context control. */
@@ -227,15 +334,19 @@ function modelRow(model) {
   const override = selected.get(model.id) ?? null;
   const defaultSize = upstream ?? sizes[0];
   // The empty value means automatic, not a numeric override of this catalog's default.
-  context.add(new Option(upstream ? `上游 · ${number.format(upstream)} tokens` : `${defaultSize / 1000}K（默认）`, ''));
+  context.add(new Option(upstream ? `自动 · 上游 ${number.format(upstream)} tokens` : `自动 · ${defaultSize / 1000}K`, ''));
   for (const size of [...new Set([...sizes, ...(override ? [override] : [])])].sort((a, b) => a - b)) {
-    if (size === defaultSize && size !== override) continue;
     const label = sizes.includes(size) ? `${size / 1000}K` : `${number.format(size)} tokens`;
-    context.add(new Option(label, String(size)));
+    context.add(new Option(`固定 · ${label}`, String(size)));
   }
   context.hidden = !checkbox.checked;
   context.value = override == null ? '' : String(override);
   checkbox.addEventListener('change', () => {
+    if (checkbox.checked && selected.size >= limits.selected) {
+      checkbox.checked = false;
+      status(`最多选择 ${limits.selected} 个模型，请先取消其他模型。`, true);
+      return;
+    }
     if (checkbox.checked) selected.set(model.id, null);
     else selected.delete(model.id);
     context.value = '';
@@ -249,21 +360,44 @@ function modelRow(model) {
 
 /** Updates the model selection count without rebuilding focused controls. */
 function renderCount() {
-  field('model-count').textContent = `已选 ${selected.size} 个，可多选。`;
+  field('model-count').textContent = selected.size > limits.selected
+    ? `已选 ${selected.size} 个，超过 ${limits.selected} 个上限；请取消多余选择后再保存。`
+    : `已选 ${selected.size} 个，最多 ${limits.selected} 个。`;
 }
 
 /** Refreshes the rows after a profile change or successful list request. */
 function renderModels() {
   models.replaceChildren();
-  if (catalog.length === 0) models.append(element('p', '暂无模型，填写 Base URL 和密钥后点击「获取模型」。', 'empty'));
-  for (const model of catalog) models.append(modelRow(model));
+  if (retainedModels.length) {
+    const heading = element('h3', catalog.length ? '已选但未在本次目录确认' : '此前已选模型');
+    const rows = element('div', undefined, 'rows');
+    rows.append(...retainedModels.map(modelRow));
+    models.append(heading, rows);
+  }
+  if (catalog.length) {
+    const rows = element('div', undefined, 'rows');
+    rows.append(...catalog.map(modelRow));
+    models.append(element('h3', `本次目录 · ${catalog.length} 个模型`), rows);
+  } else if (!retainedModels.length) {
+    models.append(element('p', '暂无模型，填写 Base URL 和密钥后点击「获取模型」。', 'empty'));
+  }
   renderCount();
 }
 
-/** Clears stale model choices when the upstream endpoint or Agent type changes. */
+/** Keeps the catalog attached to its canonical upstream, not the raw input text. */
 function handleUpstreamChange() {
   syncStoredKeys();
+  const upstream = providerAddress(base.value);
+  base.setCustomValidity(upstream === null ? '请输入有效的供应商 Base URL（本机可用 HTTP）' : '');
+  if (upstream === null || upstream === catalogProvider) return;
+  // An entered key belongs to the address at which it was entered, just like a saved key.
+  if (catalogProvider !== null) {
+    for (const input of keys.querySelectorAll('input')) input.value = '';
+    showKeyFailures([]);
+  }
+  catalogProvider = upstream;
   catalog = [];
+  retainedModels = [];
   selected.clear();
   renderModels();
   status('供应商设置已更改，请重新获取模型。');
@@ -286,29 +420,27 @@ function showKeyFailures(failures) {
 /** Reconciles selection against a complete catalog, without assuming failed keys lost their models. */
 function applyCatalog(result) {
   if (result.successfulKeys === 0) return [];
-  const next = new Map(result.models.map((model) => [model.id, model]));
-  const unavailable = [];
-  for (const model of catalog) {
-    if (!selected.has(model.id) || next.has(model.id)) continue;
-    if (result.failures.length) next.set(model.id, model);
-    else {
-      unavailable.push(model.name);
-      selected.delete(model.id);
-    }
+  const next = new Set(result.models.map(({ id }) => id));
+  const missing = [...retainedModels, ...catalog].filter(({ id }) => selected.has(id) && !next.has(id));
+  if (!result.failures.length) {
+    for (const model of missing) selected.delete(model.id);
   }
-  catalog = [...next.values()];
+  retainedModels = result.failures.length ? missing : [];
+  catalog = result.models;
   renderModels();
-  return unavailable;
+  return result.failures.length ? [] : missing.map(({ name }) => name);
 }
 
 /** Requests a catalog and summarizes the outcome without losing its per-key attribution. */
 function handleFetch() {
+  if (conflicted) return;
+  handleUpstreamChange();
   if (!base.reportValidity()) return;
   perform(async () => {
     showKeyFailures([]);
     status('正在获取模型…');
     const result = await request('/api/models', {
-      agent: editingAgent, baseUrl: base.value, keys: keyChanges(),
+      agent: editingAgent, baseUrl: base.value, keys: checkedKeyChanges(), revision: current?.revision ?? null,
     });
     showKeyFailures(result.failures);
     const unavailable = applyCatalog(result);
@@ -316,7 +448,7 @@ function handleFetch() {
       status('未获取到模型，已保留原有选择。请查看各密钥的错误。', true);
       return;
     }
-    const partial = result.failures.length ? ' 部分密钥获取失败，已保留此前选中的模型。' : '';
+    const partial = result.failures.length ? ` 部分目录不完整，另保留 ${retainedModels.length} 个此前选中的模型。` : '';
     const removedModels = unavailable.length ? ` 已取消不可用模型：${unavailable.join('、')}。` : '';
     status(`获取到 ${result.models.length} 个模型。${partial}${removedModels}`);
   });
@@ -325,19 +457,27 @@ function handleFetch() {
 /** Saves through the single Rust writer and discards the submitted key inputs. */
 function handleSave(event) {
   event.preventDefault();
+  if (conflicted) return;
+  handleUpstreamChange();
+  if (!base.reportValidity()) return;
   perform(async () => {
     showKeyFailures([]);
-    status('正在保存…');
+    status('正在写入本地配置…');
+    const name = nameInput.value.trim();
+    if (!name || utf8.encode(name).length > limits.nameBytes) throw new Error(`请输入名称（最多 ${limits.nameBytes} 字节）。`);
+    if (selected.size > limits.selected) throw new Error(`最多选择 ${limits.selected} 个模型，请取消多余选择。`);
     const { saved, warning } = await request('/api/profiles', {
+      revision: current?.revision ?? null,
       profile: {
-        agent: editingAgent, name: nameInput.value, baseUrl: base.value,
-        models: catalog, selected: [...selected].map(([id, contextOverride]) => ({ id, contextOverride })),
+        agent: editingAgent, name, baseUrl: catalogProvider,
+        models: [...retainedModels, ...catalog].filter(({ id }) => selected.has(id)),
+        selected: [...selected].map(([id, contextOverride]) => ({ id, contextOverride })),
       },
-      keys: keyChanges(),
+      keys: checkedKeyChanges(),
     });
     updateProfile(saved);
     dialog.close();
-    homeStatus(warning ? `配置已保存。${warning}` : '配置已保存。');
+    homeStatus(warning ? `配置已保存到本地文件。${warning}` : '配置已保存到本地文件。');
   });
 }
 
@@ -355,9 +495,13 @@ dialog.addEventListener('close', () => {
 });
 field('add-key').addEventListener('click', () => addKey());
 field('fetch').addEventListener('click', handleFetch);
+field('load-latest').addEventListener('click', readLatest);
+field('use-latest').addEventListener('click', () => { if (!busy && latest !== undefined) loadEditor(latest ?? undefined); });
+field('keep-draft').addEventListener('click', () => { if (!busy) rebaseDraft(); });
+base.addEventListener('input', () => base.setCustomValidity(''));
 base.addEventListener('change', handleUpstreamChange);
 editor.addEventListener('submit', handleSave);
 perform(async () => {
-  profiles = await request('/api/profiles');
+  [limits, profiles] = await Promise.all([request('/api/limits'), request('/api/profiles')]);
   loaded = true;
 });

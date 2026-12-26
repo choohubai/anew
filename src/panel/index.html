@@ -28,9 +28,18 @@
             <label class="field"><span>名称</span><input id="name" required placeholder="例如：我的 Claude"></label>
             <label class="field"><span>Base URL</span><input id="base-url" type="url" required placeholder="https://example.com/v1"></label>
           </section>
-          <section aria-labelledby="credentials"><div class="section-title"><div><h2 id="credentials">API 密钥</h2><p>添加多把密钥，分别获取各自可用的模型。</p></div><button id="add-key" type="button">＋ 添加密钥</button></div><div id="keys" class="rows"></div><p id="key-origin" hidden>Base URL 的来源已变更，请添加该供应商的密钥。</p></section>
+          <section aria-labelledby="credentials"><div class="section-title"><div><h2 id="credentials">API 密钥</h2><p>添加多把密钥，分别获取各自可用的模型。</p></div><button id="add-key" type="button">＋ 添加密钥</button></div><div id="keys" class="rows"></div><p id="key-origin" hidden>Base URL 已切换到不同的供应商地址，请输入该地址的密钥。</p></section>
           <section aria-labelledby="catalog"><div class="section-title"><div><h2 id="catalog">模型</h2><p id="model-count">可选择多个模型。</p></div><button id="fetch" type="button">获取模型</button></div><div id="models" class="rows"></div></section>
-          <footer><p id="status" role="status" aria-live="polite"></p><button type="submit" class="primary">保存配置</button></footer>
+          <section id="conflict" aria-labelledby="conflict-title" hidden>
+            <h2 id="conflict-title">配置已在其他窗口更改</h2>
+            <p id="conflict-summary">先读取最新配置。当前草稿会保留，不会自动写入。</p>
+            <div class="conflict-actions">
+              <button id="load-latest" type="button">读取最新配置</button>
+              <button id="use-latest" type="button" hidden>放弃草稿并采用最新配置</button>
+              <button id="keep-draft" type="button" hidden>保留草稿并基于最新版编辑</button>
+            </div>
+          </section>
+          <footer><p id="status" role="status" aria-live="polite"></p><button id="save" type="submit" class="primary">保存配置</button></footer>
         </fieldset>
     </form>
   </dialog>
