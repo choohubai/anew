@@ -17,16 +17,25 @@ impl Drop for Panel {
 }
 
 impl Panel {
-    fn start(root: &std::path::Path, timeout_ms: Option<u64>) -> (Self, String) {
+    fn start(
+        root: &std::path::Path,
+        model_timeout_ms: Option<u64>,
+        write_timeout_ms: Option<u64>,
+    ) -> (Self, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_anew"));
         command
             .arg("panel")
             .env("XDG_CONFIG_HOME", root)
             .stdout(Stdio::piped());
-        if let Some(ms) = timeout_ms {
-            command.env("ANEW_MODEL_TIMEOUT_MS", ms.to_string());
-        } else {
-            command.env_remove("ANEW_MODEL_TIMEOUT_MS");
+        for (name, milliseconds) in [
+            ("ANEW_MODEL_TIMEOUT_MS", model_timeout_ms),
+            ("ANEW_WRITE_TIMEOUT_MS", write_timeout_ms),
+        ] {
+            if let Some(ms) = milliseconds {
+                command.env(name, ms.to_string());
+            } else {
+                command.env_remove(name);
+            }
         }
         let mut panel = Self(command.spawn().unwrap());
         let mut line = String::new();
@@ -50,9 +59,9 @@ fn client() -> ureq::Agent {
         .into()
 }
 
-fn model_request(client: &ureq::Agent, origin: &str, request: &Value) -> (u16, Value) {
+fn post(client: &ureq::Agent, origin: &str, path: &str, request: &Value) -> (u16, Value) {
     let mut response = client
-        .post(format!("{origin}/api/models"))
+        .post(format!("{origin}{path}"))
         .header("Origin", origin)
         .header("Content-Type", "application/json")
         .send_json(request)
@@ -66,7 +75,7 @@ fn model_request(client: &ureq::Agent, origin: &str, request: &Value) -> (u16, V
 #[test]
 fn spawned_model_worker_fetches_catalog_using_an_unsaved_key() {
     let root = tempfile::tempdir().unwrap();
-    let (_panel, origin) = Panel::start(root.path(), None);
+    let (_panel, origin) = Panel::start(root.path(), None, None);
 
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let request = json!({
@@ -90,7 +99,7 @@ fn spawned_model_worker_fetches_catalog_using_an_unsaved_key() {
             ))
             .unwrap();
         });
-        let (status, body) = model_request(&client(), &origin, &request);
+        let (status, body) = post(&client(), &origin, "/api/models", &request);
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["models"][0]["id"], "fixture-model");
         assert_eq!(body["models"][0]["upstreamContext"], 200000);
@@ -105,7 +114,7 @@ fn spawned_model_worker_fetches_catalog_using_an_unsaved_key() {
 fn real_model_workers_release_both_slots_on_timeout() {
     use std::io::{Read, Write};
     let root = tempfile::tempdir().unwrap();
-    let (_panel, origin) = Panel::start(root.path(), Some(3_000));
+    let (_panel, origin) = Panel::start(root.path(), Some(3_000), None);
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
     let input = json!({"agent":"gpt", "baseUrl":format!("http://{}", upstream.local_addr().unwrap()),
@@ -141,7 +150,7 @@ fn real_model_workers_release_both_slots_on_timeout() {
         assert!(headers.starts_with(b"GET /v1/models "));
     };
     let client = client();
-    let fetch = || model_request(&client, &origin, &input);
+    let fetch = || post(&client, &origin, "/api/models", &input);
     std::thread::scope(|scope| {
         let first = scope.spawn(&fetch);
         let second = scope.spawn(&fetch);
@@ -176,5 +185,135 @@ fn real_model_workers_release_both_slots_on_timeout() {
         let (status, reply) = retry.join().unwrap();
         assert_eq!(status, 200, "{reply}");
         assert_eq!(reply["models"][0]["id"], "available");
+    });
+}
+
+fn availability_fixture() -> (tempfile::TempDir, std::fs::File, Value) {
+    use std::fs::{self, OpenOptions};
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("anew");
+    fs::create_dir(&directory).unwrap();
+    let revision = Uuid::new_v4();
+    let config = json!({"agents":[{
+        "profile":{"agent":"gpt", "name":"Lock fixture", "baseUrl":"https://fixture.invalid/v1", "models":[], "selected":[]},
+        "keyIds":[], "enabled":false, "needsRestart":false, "revision":revision
+    }]});
+    fs::write(
+        directory.join("agents.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(directory.join("agents.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    (
+        root,
+        lock,
+        json!({"agent":"gpt", "enabled":false, "revision":revision}),
+    )
+}
+
+#[test]
+fn real_write_workers_release_all_slots_after_waiting_for_a_lock() {
+    let (root, lock, request) = availability_fixture();
+    let (_panel, origin) = Panel::start(root.path(), None, Some(3_000));
+    let client = client();
+    let run = || post(&client, &origin, "/api/availability", &request);
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..4).map(|_| scope.spawn(&run)).collect();
+        for job in jobs {
+            assert_eq!(
+                job.join().unwrap(),
+                (
+                    400,
+                    json!({"error":"配置操作超时，请重新读取配置以确认是否已保存"})
+                )
+            );
+        }
+    });
+    drop(lock);
+    let (status, reply) = run();
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["saved"]["revision"], request["revision"]);
+    assert_eq!(reply["saved"]["enabled"], false);
+}
+
+#[cfg(windows)]
+#[test]
+fn stopping_the_panel_ends_a_worker_waiting_for_the_config_lock() {
+    use std::{
+        mem,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        time::Instant,
+    };
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        },
+    };
+
+    fn worker_of(parent: u32) -> Option<OwnedHandle> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        assert_ne!(
+            snapshot,
+            windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+        );
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+        while ok != 0 {
+            if entry.th32ParentProcessID == parent {
+                let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, entry.th32ProcessID) };
+                if !child.is_null() {
+                    return Some(unsafe { OwnedHandle::from_raw_handle(child) });
+                }
+            }
+            ok = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+        }
+        None
+    }
+
+    let (root, _lock, request) = availability_fixture();
+    let (mut panel, origin) = Panel::start(root.path(), None, None);
+    let parent = panel.0.id();
+    // Startup also uses a worker; wait for a request blocked on the lock to
+    // remain pending before choosing its process handle.
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            client()
+                .post(format!("{origin}/api/availability"))
+                .header("Origin", &origin)
+                .header("Content-Type", "application/json")
+                .send_json(&request)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let child = loop {
+            if let Some(child) = worker_of(parent) {
+                if unsafe { WaitForSingleObject(child.as_raw_handle(), 200) } != WAIT_OBJECT_0 {
+                    break child;
+                }
+            }
+            assert!(Instant::now() < deadline, "write worker did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        panel.0.kill().unwrap();
+        panel.0.wait().unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.as_raw_handle(), 2_000) },
+            WAIT_OBJECT_0
+        );
+        assert!(request.join().unwrap().is_err());
     });
 }

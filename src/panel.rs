@@ -110,22 +110,15 @@ struct Panel {
     models: Semaphore,
     model_timeout: Duration,
     writes: Semaphore,
+    write_timeout: Duration,
 }
 
 type Reply = Response<Full<Bytes>>;
 
 #[tokio::main]
 pub async fn serve(store: Store, port: u16) -> Result<(), &'static str> {
-    let model_timeout = match std::env::var("ANEW_MODEL_TIMEOUT_MS") {
-        Ok(value) => value
-            .parse::<u64>()
-            .ok()
-            .filter(|ms| *ms > 0 && *ms <= 30_000)
-            .map(Duration::from_millis)
-            .ok_or("ANEW_MODEL_TIMEOUT_MS 必须为 1 到 30000 的整数")?,
-        Err(std::env::VarError::NotPresent) => MODEL_TIMEOUT,
-        Err(_) => return Err("ANEW_MODEL_TIMEOUT_MS 无效"),
-    };
+    let model_timeout = operation_timeout("ANEW_MODEL_TIMEOUT_MS", MODEL_TIMEOUT)?;
+    let write_timeout = operation_timeout("ANEW_WRITE_TIMEOUT_MS", WRITE_TIMEOUT)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|_| "无法启动本地 Agent 面板")?;
@@ -137,22 +130,36 @@ pub async fn serve(store: Store, port: u16) -> Result<(), &'static str> {
         if let Err(error) = run_worker(
             &startup,
             WorkerRequest::Recover,
-            tokio::time::Instant::now() + WRITE_TIMEOUT,
+            tokio::time::Instant::now() + write_timeout,
         )
         .await
         {
             eprintln!("{error}");
         }
     });
-    accept(listener, store, model_timeout)
+    accept(listener, store, model_timeout, write_timeout)
         .await
         .map_err(|_| "无法接受面板连接")
+}
+
+fn operation_timeout(name: &str, default: Duration) -> Result<Duration, &'static str> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_millis)
+            .filter(|&duration| !duration.is_zero() && duration <= default)
+            .ok_or("面板超时设置必须是正整数，且不能超过默认毫秒数"),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(_) => Err("无法读取面板超时设置"),
+    }
 }
 
 async fn accept(
     listener: TcpListener,
     store: Arc<Store>,
     model_timeout: Duration,
+    write_timeout: Duration,
 ) -> io::Result<()> {
     let address = listener.local_addr()?;
     let state = Arc::new(Panel {
@@ -161,6 +168,7 @@ async fn accept(
         models: Semaphore::new(MAX_MODEL_JOBS),
         model_timeout,
         writes: Semaphore::new(MAX_WRITE_JOBS),
+        write_timeout,
     });
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -279,7 +287,7 @@ impl Panel {
             .writes
             .try_acquire()
             .map_err(|_| "正在处理配置，请稍后再试")?;
-        let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + self.write_timeout;
         let WorkerReply::Saved(mut result) =
             run_worker(&self.store, action(input), deadline).await?
         else {
@@ -378,7 +386,13 @@ async fn run_worker(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let mut worker = command.spawn().map_err(|_| "无法启动模型获取程序")?;
+    #[cfg(windows)]
+    let job = windows_worker_job::create().map_err(|_| "无法创建配置工作进程的退出保护")?;
+    let mut worker = command.spawn().map_err(|_| "无法启动配置工作程序")?;
+    #[cfg(windows)]
+    windows_worker_job::assign(&job, &worker).map_err(|_| "无法绑定配置工作进程的退出保护")?;
+    // Do not send a request until the worker belongs to the job. If the
+    // panel exits before assignment, the child gets EOF without a request.
     let exchange = async {
         let mut stdin = worker.stdin.take().expect("piped stdin");
         let mut stdout = worker
@@ -405,6 +419,56 @@ async fn run_worker(
             let _ = worker.kill().await;
             Err(timed_out.into())
         }
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+mod windows_worker_job {
+    use std::{
+        io, mem,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    pub(super) fn create() -> io::Result<OwnedHandle> {
+        // An unnamed job with default attributes is not inherited by the worker.
+        let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: creation returned a valid, uniquely owned handle.
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the type and size match JobObjectExtendedLimitInformation.
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_ref(&info).cast(),
+                mem::size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub(super) fn assign(job: &OwnedHandle, worker: &tokio::process::Child) -> io::Result<()> {
+        let process = worker
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("worker already exited"))?;
+        // SAFETY: both owning values outlive the call.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -445,7 +509,12 @@ mod tests {
         let listener = TcpListener::from_std(listener).unwrap();
         (
             origin,
-            tokio::spawn(accept(listener, Arc::new(store), MODEL_TIMEOUT)),
+            tokio::spawn(accept(
+                listener,
+                Arc::new(store),
+                MODEL_TIMEOUT,
+                WRITE_TIMEOUT,
+            )),
         )
     }
 
