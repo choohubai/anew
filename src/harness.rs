@@ -30,9 +30,7 @@ pub fn launch(mut args: impl Iterator<Item = String>) -> EditResult<()> {
     store.harness_profile(agent)?;
     match agent {
         Agent::Claude => {
-            let exe = executable(agent)?;
-            let home = claude_home()?;
-            claude::launch(&store, &home, || ensure_closed(agent), || spawn(&exe, None))?;
+            launch_claude(&store)?;
             println!("已写入所选模型并发起 Claude Desktop 启动；历史由客户端原生导入器确认。");
         }
         Agent::Gpt => {
@@ -73,6 +71,17 @@ pub fn launch(mut args: impl Iterator<Item = String>) -> EditResult<()> {
         }
     }
     Ok(())
+}
+
+fn launch_claude(store: &Store) -> EditResult<()> {
+    let closed = || ensure_closed(Agent::Claude);
+    #[cfg(windows)]
+    if std::env::var_os("ANEW_CLAUDE_EXE").is_none() {
+        windows_app::check_claude_installed()?;
+        return claude::launch(store, &claude_home()?, closed, windows_app::activate_claude);
+    }
+    let exe = executable(Agent::Claude)?;
+    claude::launch(store, &claude_home()?, closed, || spawn(&exe, None))
 }
 
 pub fn restore(mut args: impl Iterator<Item = String>) -> EditResult<()> {

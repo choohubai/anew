@@ -48,6 +48,8 @@
 
 不把写文件或发起进程视为应用成功。验证时在隔离用户环境使用一次性测试网关和合成历史，不启动当前用户的客户端。
 
+Windows 验收前检查：Claude Desktop 官方 MSIX `20.3155.1.0` 的主应用身份为 `Claude_pzs8sxrjxfjjc!Claude`，包清单确认 `%LOCALAPPDATA%\Claude-3p` 不做文件虚拟化。启动器按应用身份打开此包，不另写包内配置；商店版 ChatGPT `26.1218.6710.0` 仍使用已实现的 Codex 启动路径。使用合成密钥时，隔离面板能分别获取两组本机测试模型，测试网关的 Messages 和 Responses 流式响应已独立验证；两端客户端未启动，模型选择、客户端请求、适用的历史接续及恢复待在隔离桌面实测。
+
 ## 4. 参考
 
 - [Magpie 源码](https://github.com/yetone/magpie)：用于第三步的供应商字段、多密钥、模型列表和表单参考；[设置保存实现](https://github.com/yetone/magpie/blob/7259a95485f09471c76727fbbd2cea02aae144ff/internal/settings/settings.go#L4304-L4338)用于参考集中 JSON、只读检查和原子写入。

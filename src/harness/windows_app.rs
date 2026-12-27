@@ -1,4 +1,4 @@
-//! The Windows Store Codex app, not ChatGPT Classic or the Codex CLI.
+//! Native Windows package registration and activation for the desktop clients.
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -27,31 +27,34 @@ use windows_sys::Win32::{
 use super::matching_windows_process;
 use crate::agent_config::ConfigResult;
 
-const FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
-const AUMID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+const CODEX_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+const CODEX_AUMID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+const CLAUDE_FAMILY: &str = "Claude_pzs8sxrjxfjjc";
+const CLAUDE_AUMID: &str = "Claude_pzs8sxrjxfjjc!Claude";
 const CHECK_RUNNING: &str = "无法确认 Microsoft Store 版 ChatGPT 已退出";
+
+pub(super) fn check_claude_installed() -> ConfigResult<()> {
+    match package_registered(CLAUDE_FAMILY) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "当前用户未安装受支持的 Claude Desktop MSIX；非打包版请指定 ANEW_CLAUDE_EXE，未写入配置",
+        ),
+        Err(()) => Err("无法确认 Claude Desktop MSIX 是否已安装，未写入配置"),
+    }
+}
+
+pub(super) fn activate_claude() -> ConfigResult<()> {
+    activate(CLAUDE_AUMID).map_err(|()| "未能发起 Claude Desktop 启动；配置已记录，可还原")
+}
 
 pub(super) struct CodexStoreApp;
 
 impl CodexStoreApp {
     pub(super) fn check_launch(&self) -> ConfigResult<()> {
-        let family = wide(FAMILY);
-        let mut count = 0;
-        let mut len = 0;
-        // A size-only query of registrations for the current user.
-        let status = unsafe {
-            GetPackagesByPackageFamily(
-                family.as_ptr(),
-                &mut count,
-                null_mut(),
-                &mut len,
-                null_mut(),
-            )
-        };
-        match status {
-            ERROR_SUCCESS | ERROR_INSUFFICIENT_BUFFER if count > 0 => self.check_closed(),
-            ERROR_SUCCESS => Err("当前用户未安装 Microsoft Store 版 ChatGPT（Codex），未写入配置"),
-            _ => Err("无法确认 Microsoft Store 版 ChatGPT 是否已安装，未写入配置"),
+        match package_registered(CODEX_FAMILY) {
+            Ok(true) => self.check_closed(),
+            Ok(false) => Err("当前用户未安装 Microsoft Store 版 ChatGPT（Codex），未写入配置"),
+            Err(()) => Err("无法确认 Microsoft Store 版 ChatGPT 是否已安装，未写入配置"),
         }
     }
 
@@ -63,24 +66,49 @@ impl CodexStoreApp {
     }
 
     pub(super) fn activate(&self) -> ConfigResult<()> {
-        let explorer = wide("explorer.exe");
-        let app = wide(&format!(r"shell:AppsFolder\{AUMID}"));
-        // Same shell activation as Magpie. No child CODEX_HOME or executable alias.
-        let result = unsafe {
-            ShellExecuteW(
-                null_mut(),
-                std::ptr::null(),
-                explorer.as_ptr(),
-                app.as_ptr(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if result as isize <= 32 {
-            return Err("未能发起 Microsoft Store 版 ChatGPT 启动；配置已记录，可还原");
-        }
-        Ok(())
+        activate(CODEX_AUMID)
+            .map_err(|()| "未能发起 Microsoft Store 版 ChatGPT 启动；配置已记录，可还原")
     }
+}
+
+fn package_registered(family: &str) -> Result<bool, ()> {
+    let family = wide(family);
+    let mut count = 0;
+    let mut len = 0;
+    // A size-only query of registrations for the current user.
+    let status = unsafe {
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            null_mut(),
+            &mut len,
+            null_mut(),
+        )
+    };
+    match status {
+        ERROR_SUCCESS | ERROR_INSUFFICIENT_BUFFER => Ok(count > 0),
+        _ => Err(()),
+    }
+}
+
+fn activate(aumid: &str) -> Result<(), ()> {
+    let explorer = wide("explorer.exe");
+    let app = wide(&format!(r"shell:AppsFolder\{aumid}"));
+    // Same shell activation as Magpie; no direct EXE or execution alias.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            std::ptr::null(),
+            explorer.as_ptr(),
+            app.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn has_codex_package(pid: u32) -> ConfigResult<bool> {
@@ -99,7 +127,8 @@ fn has_codex_package(pid: u32) -> ConfigResult<bool> {
         CloseHandle(process);
         match status {
             ERROR_SUCCESS => {
-                Ok(OsString::from_wide(&family[..len as usize - 1]).eq_ignore_ascii_case(FAMILY))
+                Ok(OsString::from_wide(&family[..len as usize - 1])
+                    .eq_ignore_ascii_case(CODEX_FAMILY))
             }
             APPMODEL_ERROR_NO_PACKAGE => Ok(false),
             _ => Err(CHECK_RUNNING),

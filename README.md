@@ -56,7 +56,7 @@ cargo run --locked -- launch gpt
 
 `--import` 仅用于隔离直启，并且只迁移明确指定 UUID 的、隔离库内已存在且未使用的 OpenAI 分页会话。它只改供应商标记，不改消息；商店版启动不迁移默认历史。续聊请求可能把历史发送给所配置的供应商。
 
-**启动范围**：Windows 的 Claude Desktop 直启使用 `ANEW_CLAUDE_EXE`，ChatGPT 非商店版直启使用 `ANEW_CHATGPT_EXE`，均需绝对程序路径；macOS 默认从 `/Applications` 找对应应用，也可明确指定。尚未完成真实客户端的模型请求、安装渠道和历史接续验收。
+**启动范围**：Windows 的官方 Claude Desktop MSIX（`Claude_pzs8sxrjxfjjc!Claude`，且包清单将 `Claude-3p` 排除在文件虚拟化之外）按应用身份启动，写入 `%LOCALAPPDATA%\Claude-3p`，不直接运行包内 EXE。非打包版 Claude Desktop 和非商店版 ChatGPT 分别使用绝对程序路径 `ANEW_CLAUDE_EXE` 和 `ANEW_CHATGPT_EXE`；macOS 默认从 `/Applications` 找对应应用，也可明确指定。尚未完成真实客户端的模型请求、安装渠道和历史接续验收。
 
 完全退出客户端后，用 `anew restore claude` 或 `anew restore gpt` 还原。Codex 还原以启动时的目标目录为准；如果改过 Windows 的 `CODEX_HOME`，先设回应用时的值。隔离 Codex 已迁移历史时先用 `anew undo-import gpt`；切换供应商地址或密钥前同样先撤销迁移并还原配置。还原不改动使用自定义供应商新建的会话（重接时需保留原地址和已保存密钥），也不删除 Claude 原生导入器已经复制的会话。客户端的受管策略如果限制供应商或模型目录，仍优先于 `anew` 写入的用户配置。
 
