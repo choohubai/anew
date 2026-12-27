@@ -20,40 +20,55 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
           $build = Join-Path $env:RUNNER_TEMP 'anew-build'
-          cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir $build
+          cargo build --release --locked --features windows-settings --target x86_64-pc-windows-msvc --target-dir $build
           if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
-          $archive = Join-Path $env:RUNNER_TEMP 'wix.3.14.1.zip'
-          $tools = Join-Path $env:RUNNER_TEMP 'wix-3.14.1'
-          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/wix/3.14.1/wix.3.14.1.nupkg' -OutFile $archive
-          if ((Get-FileHash $archive).Hash -ne '15D50463C73DCE31FBEA5440AC33AF47E92D54D4188166D207E9E39577B8FE0F') {
-            throw 'Unexpected WiX archive hash.'
-          }
-          Expand-Archive $archive $tools
-          ./packaging/windows.ps1 -WixBin (Join-Path $tools 'tools') -Binary (Join-Path $build 'x86_64-pc-windows-msvc/release/anew.exe')
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          $release = Join-Path $build 'x86_64-pc-windows-msvc/release'
+          ./packaging/windows.ps1 -MakeNsis $nsis -Binary (Join-Path $release 'anew.exe') -SettingsBinary (Join-Path $release 'anew-settings.exe')
       - name: Smoke test install and uninstall on the runner
         shell: pwsh
         run: |
-          $msi = (Get-ChildItem dist/*.msi -File).FullName
-          $exe = Join-Path $env:LOCALAPPDATA 'anew\anew.exe'
-          if (Test-Path -LiteralPath (Split-Path $exe)) { throw 'The test install directory is not empty.' }
-          function Invoke-Installer([string]$operation) {
-            $p = Start-Process msiexec.exe -ArgumentList "$operation `"$msi`" /qn /norestart" -PassThru -Wait
-            if ($p.ExitCode -ne 0) { throw "Windows Installer $operation exited with $($p.ExitCode)." }
+          $setup = (Get-ChildItem dist/*-setup.exe -File).FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'anew test install'
+          $exe = Join-Path $dir 'anew.exe'
+          $settings = Join-Path $dir 'anew-settings.exe'
+          $uninstaller = Join-Path $dir 'Uninstall.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'anew Settings.lnk'
+          $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\anew-setup'
+          foreach ($path in @($dir, $shortcut, $registration)) {
+            if (Test-Path -LiteralPath $path) { throw "An anew test install path is already occupied: $path" }
           }
-          Invoke-Installer '/i'
+          function Invoke-Setup([string]$file, [string]$options) {
+            $p = Start-Process -FilePath $file -ArgumentList $options -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "Installer $file exited with $($p.ExitCode)." }
+          }
+          Invoke-Setup $setup "/S /D=$dir"
           try {
-            $expected = & (Join-Path $env:RUNNER_TEMP 'anew-build/x86_64-pc-windows-msvc/release/anew.exe')
-            if ($LASTEXITCODE -ne 0) { throw 'Built binary failed to report its version.' }
-            $installed = & $exe
-            if ($LASTEXITCODE -ne 0 -or $installed -ne $expected) { throw 'Installed binary failed to report the expected version.' }
+            $release = Join-Path $env:RUNNER_TEMP 'anew-build/x86_64-pc-windows-msvc/release'
+            foreach ($name in @('anew.exe', 'anew-settings.exe')) {
+              if ((Get-FileHash -LiteralPath (Join-Path $dir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $release $name)).Hash) {
+                throw "Wrong program installed: $name"
+              }
+            }
+            & $exe
+            if ($LASTEXITCODE -ne 0) { throw 'Installed binary failed to run.' }
+            if ((Get-FileHash -LiteralPath (Join-Path $dir 'LICENSE')).Hash -ne (Get-FileHash LICENSE).Hash) { throw 'Wrong license installed.' }
+            if ((Get-ItemProperty -LiteralPath $registration).InstallLocation -ne $dir) { throw 'Unexpected Windows uninstall registration.' }
+            if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw 'Start menu shortcut was not installed.' }
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+            if ($link.TargetPath -ne $settings -or $link.Arguments -ne '') { throw 'Start menu shortcut does not open the settings app.' }
+            & "$env:WINDIR/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -File ./packaging/test-windows-window.ps1 -Settings $link.TargetPath
+            if ($LASTEXITCODE -ne 0) { throw 'Installed settings window failed its smoke test.' }
           } finally {
-            Invoke-Installer '/x'
+            Invoke-Setup $uninstaller '/S'
           }
-          if (Test-Path -LiteralPath (Split-Path $exe)) { throw 'Uninstall did not remove the test install directory.' }
+          foreach ($path in @($dir, $shortcut, $registration)) {
+            if (Test-Path -LiteralPath $path) { throw "Uninstall did not remove $path" }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: anew-windows-x64
-          path: dist/*.msi
+          path: dist/*-setup.exe
           if-no-files-found: error
 
   macos:

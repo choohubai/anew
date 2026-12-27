@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+default-run = "anew"
+
+[[bin]]
+name = "anew-settings"
+path = "src/windows_settings.rs"
+required-features = ["windows-settings"]
+
+[features]
+windows-settings = ["dep:tao", "dep:webview2-com", "dep:wry"]
 
 [dependencies]
 directories = "6"
@@ -32,5 +41,8 @@ security-framework = "2.11"
 security-framework-sys = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tao = { version = "0.38", default-features = false, features = ["rwh_06"], optional = true }
+webview2-com = { version = "0.39", optional = true }
+wry = { version = "0.58", default-features = false, optional = true }
 keyring = { version = "3", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

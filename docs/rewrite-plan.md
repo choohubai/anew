@@ -52,13 +52,14 @@ Windows 验收前检查：Claude Desktop 官方 MSIX `20.3155.1.0` 的主应用�
 
 ### 第五步：测试打包
 
-A04 真实客户端验收尚未完成。先构建不发布的测试安装包，不把它视为 A04 放行或 A05 通过。Windows x64 使用当前用户 MSI；macOS 在原生 Apple Silicon、Intel 环境分别构建 `.pkg`。[手动打包工作流](../.github/workflows/package.yml)仅保留构建产物，不发布。安装器不安装客户端，不注入或删除用户数据；注入冒烟仍须在隔离桌面实测。
+A04 真实客户端验收尚未完成。先构建不发布的测试安装包，不把它视为 A04 放行或 A05 通过。Windows x64 使用独立 EXE 安装器，按 Magpie 的首次安装流程先显示可更改的目录，再为当前用户安装并提供打开面板的入口；不安装或迁移旧 MSI。macOS 在原生 Apple Silicon、Intel 环境分别构建 `.pkg`。[手动打包工作流](../.github/workflows/package.yml)仅保留构建产物，不发布。安装器不安装客户端，不注入或删除用户数据；注入冒烟仍须在隔离桌面实测。
 
-- Windows 11 x64：已用本机 GNU 工具链重建 `anew-0.1.0-windows-x64.msi`。解包到独立目录后核对了二进制和许可证，并验证面板可启动、读取空的隔离配置；53 项 Windows 自动化测试通过。未在当前账号注册安装，CI 的静态 MSVC 构建尚未执行，不计为安装或卸载验收。
+- Windows 11 x64：用本机 GNU 工具链构建 `anew-0.1.0-windows-x64-setup.exe`。真实向导验证了默认路径、编辑路径并安装；完成页和开始菜单快捷方式都打开已安装的独立 WebView2 窗口，窗口内加载 Claude Desktop 和 ChatGPT 的 Agent 配置页，关闭窗口后面板服务停止。测试使用临时安装目录和隔离配置，卸载清除了程序文件、快捷方式和卸载项，旧 MSI 安装未改动。54 项 Windows 自动化测试通过；远端 MSVC 构建和真实客户端注入尚未执行。
 - macOS：按架构生成安装约束，安装器拒绝覆盖已存在的专用目录；卸载脚本核对原包载荷后才删除文件。已在临时目录验证拒绝覆盖、拒绝删除不匹配文件和正常卸载的脚本路径；本机没有 macOS 原生工具，未生成 `.pkg` 或执行真实安装。
 
 ## 4. 参考
 
 - [Magpie 源码](https://github.com/yetone/magpie)：用于第三步的供应商字段、多密钥、模型列表和表单参考；[设置保存实现](https://github.com/yetone/magpie/blob/7259a95485f09471c76727fbbd2cea02aae144ff/internal/settings/settings.go#L4304-L4338)用于参考集中 JSON、只读检查和原子写入。
+- Windows 安装与窗口参考：[Magpie 首次安装及转交已安装程序](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/update/install.go#L18-L40)、[目录选择](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/gui/installdir_windows.go#L22-L97)、[Wails 应用窗口](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/gui/app.go#L492-L547)。Magpie 用应用自身安装；`anew` 用 NSIS 安装器和 Rust WebView2 宿主，不使用 MSI 或外部浏览器。
 - [ChatGPT 桌面版](https://openai.com/chatgpt/desktop/)和 [Claude Desktop 第三方网关](https://claude.com/docs/third-party/claude-desktop/gateway)：第四步用于核实客户端及其官方配置能力。能否为 ChatGPT 桌面版接入自定义模型，尚未验证。
 - 面板内置品牌图标来自 [Simple Icons](https://github.com/simple-icons/simple-icons)，分别用于标识 Claude Desktop 和 ChatGPT。

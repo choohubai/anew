@@ -35,9 +35,9 @@ cargo run --locked -- panel
 
 ## 安装包（测试版）
 
-在目标系统构建后打包，输出位于 `dist/`。安装包只安装 `anew` 和许可证，不安装或启动 Claude Desktop、ChatGPT，不写入 Agent 配置、密钥或会话，也不修改 PATH。测试包不使用发布签名，不做 macOS 公证。
+在目标系统构建后打包，输出位于 `dist/`。安装包只安装 `anew`、所需程序文件和许可证，不安装或启动 Claude Desktop、ChatGPT，不写入 Agent 配置、密钥或会话，也不修改 PATH。测试包不使用发布签名，不做 macOS 公证。
 
-- **Windows x64**：当前用户 MSI，安装到 `%LOCALAPPDATA%\anew`。需要 MSVC Rust 工具链及 [WiX Toolset 3.14.1](https://www.nuget.org/packages/wix/3.14.1)；`-WixBin` 指向 NuGet 包的 `tools` 目录。打包用的 MSVC 二进制静态链接 C 运行库。
+- **Windows x64**：当前用户 EXE 安装包，不需要管理员权限，仅支持原生 x64（AMD64）Windows。需要 MSVC Rust 工具链及 [NSIS 3](https://nsis.sourceforge.io/Download)；`-MakeNsis` 指向 `makensis.exe`。打包用的 MSVC 二进制静态链接 C 运行库。
 - **macOS**：使用系统自带的 `pkgbuild` 和 `productbuild`，在原生 Apple Silicon 或 Intel 环境分别构建对应的 `.pkg`。程序和许可证都放在 `/usr/local/libexec/anew`，不占用 `/usr/local/bin/anew`；目标目录已存在时拒绝安装。更新测试包前先卸载，并保留原安装包用于核对文件。
 
 Windows（在项目根目录运行）：
@@ -47,10 +47,13 @@ $env:RUSTFLAGS = '-C target-feature=+crt-static'
 ```
 
 ```powershell
-cargo +stable-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target/package-windows
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --features windows-settings --target x86_64-pc-windows-msvc --target-dir target/package-windows
 if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
-.\packaging\windows.ps1 -WixBin 'C:\path\to\wix\tools' -Binary '.\target\package-windows\x86_64-pc-windows-msvc\release\anew.exe'
+$release = '.\target\package-windows\x86_64-pc-windows-msvc\release'
+.\packaging\windows.ps1 -MakeNsis 'C:\Program Files (x86)\NSIS\makensis.exe' -Binary (Join-Path $release 'anew.exe') -SettingsBinary (Join-Path $release 'anew-settings.exe')
 ```
+
+本地用 GNU 工具链打包时，还须用 `-WebViewLoader` 指定该构建使用的 x64 `WebView2Loader.dll`；MSVC 构建已静态链接加载器，不需要此参数。两者均使用系统 WebView2 Runtime。
 
 macOS（仅在构建成功后打包）：
 
@@ -62,10 +65,10 @@ cargo build --release --locked --target-dir target/package-macos && bash packagi
 
 ### 安装后使用和卸载
 
-Windows 在 PowerShell 中启动面板：
+Windows 双击 `anew-<版本>-windows-x64-setup.exe`。第一页显示安装目录，默认是 `%LOCALAPPDATA%\Programs\anew`，可以直接编辑或点「浏览」选目录。完成后打开独立的 **anew 设置** 窗口；以后也可从「开始」菜单的 **anew Settings** 或安装目录的 `anew-settings.exe` 打开。此窗口使用系统 WebView2 Runtime，不会启动默认浏览器。测试版不自动升级或迁移旧 MSI；换装前若用过客户端注入，请先用旧版还原配置，再从 Windows 设置卸载旧版。仍可在 PowerShell 用原来的 CLI 手动启动面板服务（如果更改了安装目录，请使用实际路径）：
 
 ```powershell
-& "$env:LOCALAPPDATA\anew\anew.exe" panel
+& "$env:LOCALAPPDATA\Programs\anew\anew.exe" panel
 ```
 
 macOS 在终端中运行 `/usr/local/libexec/anew/anew panel`。安装后的 `launch`、`restore` 和 `undo-import` 子命令与源码构建相同，用安装后的程序调用即可。

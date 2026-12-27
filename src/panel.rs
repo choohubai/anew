@@ -117,29 +117,40 @@ type Reply = Response<Full<Bytes>>;
 
 #[tokio::main]
 pub async fn serve(store: Store, port: u16) -> Result<(), &'static str> {
+    let (url, server) = listen(store, port).await?;
+    println!("Agent 配置面板：{url}");
+    server.await
+}
+
+pub async fn listen(
+    store: Store,
+    port: u16,
+) -> Result<(String, impl Future<Output = Result<(), &'static str>>), &'static str> {
     let model_timeout = operation_timeout("ANEW_MODEL_TIMEOUT_MS", MODEL_TIMEOUT)?;
     let write_timeout = operation_timeout("ANEW_WRITE_TIMEOUT_MS", WRITE_TIMEOUT)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|_| "无法启动本地 Agent 面板")?;
     let address = listener.local_addr().map_err(|_| "无法读取本地面板地址")?;
-    println!("Agent 配置面板：http://{address}");
-    let store = Arc::new(store);
-    let startup = Arc::clone(&store);
-    tokio::spawn(async move {
-        if let Err(error) = run_worker(
-            &startup,
-            WorkerRequest::Recover,
-            tokio::time::Instant::now() + write_timeout,
-        )
-        .await
-        {
-            eprintln!("{error}");
-        }
-    });
-    accept(listener, store, model_timeout, write_timeout)
-        .await
-        .map_err(|_| "无法接受面板连接")
+    let server = async move {
+        let store = Arc::new(store);
+        let startup = Arc::clone(&store);
+        tokio::spawn(async move {
+            if let Err(error) = run_worker(
+                &startup,
+                WorkerRequest::Recover,
+                tokio::time::Instant::now() + write_timeout,
+            )
+            .await
+            {
+                eprintln!("{error}");
+            }
+        });
+        accept(listener, store, model_timeout, write_timeout)
+            .await
+            .map_err(|_| "无法接受面板连接")
+    };
+    Ok((format!("http://{address}"), server))
 }
 
 fn operation_timeout(name: &str, default: Duration) -> Result<Duration, &'static str> {
@@ -516,6 +527,24 @@ mod tests {
                 WRITE_TIMEOUT,
             )),
         )
+    }
+
+    #[tokio::test]
+    async fn panel_listener_serves_the_bound_loopback_url() {
+        let root = tempfile::tempdir().unwrap();
+        let (url, server) = listen(Store::for_test(root.path().to_owned()), 0)
+            .await
+            .unwrap();
+        let addr: std::net::SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        let task = tokio::spawn(server);
+        let status =
+            tokio::task::spawn_blocking(move || client().get(url).call().unwrap().status())
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        task.abort();
     }
 
     fn client() -> ureq::Agent {
