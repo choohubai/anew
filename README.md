@@ -31,7 +31,55 @@ cargo run --locked -- panel
 ## 当前范围
 
 - 支持独立编辑 Claude Desktop 与 ChatGPT 的 Agent 配置，获取供应商模型并保存所选模型。重新打开编辑器后，可再次点击「获取模型」查看完整目录。
-- 接入目标是 Claude Desktop 和 ChatGPT 桌面应用内的 Codex 标签页，不包括普通 ChatGPT 聊天、Work 或独立 Codex CLI。不提供代理、安装包或发布流程。
+- 接入目标是 Claude Desktop 和 ChatGPT 桌面应用内的 Codex 标签页，不包括普通 ChatGPT 聊天、Work 或独立 Codex CLI。不提供代理或自动发布。
+
+## 安装包（测试版）
+
+在目标系统构建后打包，输出位于 `dist/`。安装包只安装 `anew` 和许可证，不安装或启动 Claude Desktop、ChatGPT，不写入 Agent 配置、密钥或会话，也不修改 PATH。测试包不使用发布签名，不做 macOS 公证。
+
+- **Windows x64**：当前用户 MSI，安装到 `%LOCALAPPDATA%\anew`。需要 MSVC Rust 工具链及 [WiX Toolset 3.14.1](https://www.nuget.org/packages/wix/3.14.1)；`-WixBin` 指向 NuGet 包的 `tools` 目录。打包用的 MSVC 二进制静态链接 C 运行库。
+- **macOS**：使用系统自带的 `pkgbuild` 和 `productbuild`，在原生 Apple Silicon 或 Intel 环境分别构建对应的 `.pkg`。程序和许可证都放在 `/usr/local/libexec/anew`，不占用 `/usr/local/bin/anew`；目标目录已存在时拒绝安装。更新测试包前先卸载，并保留原安装包用于核对文件。
+
+Windows（在项目根目录运行）：
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+```
+
+```powershell
+cargo +stable-x86_64-pc-windows-msvc build --release --locked --target x86_64-pc-windows-msvc --target-dir target/package-windows
+if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
+.\packaging\windows.ps1 -WixBin 'C:\path\to\wix\tools' -Binary '.\target\package-windows\x86_64-pc-windows-msvc\release\anew.exe'
+```
+
+macOS（仅在构建成功后打包）：
+
+```bash
+cargo build --release --locked --target-dir target/package-macos && bash packaging/macos.sh target/package-macos/release/anew
+```
+
+[打包工作流](.github/workflows/package.yml)仅在手动触发时构建和保留测试产物，不发布 Release。GitHub 要求工作流先存在于远端默认分支；仅推送到开发分支不能首次触发。也可按上面的命令直接在 Mac 构建。两端实际安装和注入验收仍以[验收记录](docs/rewrite-plan.md)为准。
+
+### 安装后使用和卸载
+
+Windows 在 PowerShell 中启动面板：
+
+```powershell
+& "$env:LOCALAPPDATA\anew\anew.exe" panel
+```
+
+macOS 在终端中运行 `/usr/local/libexec/anew/anew panel`。安装后的 `launch`、`restore` 和 `undo-import` 子命令与源码构建相同，用安装后的程序调用即可。
+
+卸载前，如果曾注入到客户端，先按下文还原配置。客户端的凭据助手引用 `anew` 的绝对路径；直接移除程序不会撤销注入。
+
+- Windows：在「设置 → 应用 → 已安装的应用」卸载 `anew`。
+- macOS：用原安装包执行下方卸载脚本。它先核对安装收据和当前两个文件的内容；有文件被替换、缺失或目录内有额外文件时，不删除任何文件。
+
+```bash
+bash packaging/uninstall-macos.sh /path/to/original-anew-installer.pkg
+```
+
+两端卸载均保留 Agent 配置、系统凭据和会话。
 
 ### 启动客户端时应用已选模型
 

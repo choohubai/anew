@@ -50,6 +50,13 @@
 
 Windows 验收前检查：Claude Desktop 官方 MSIX `20.3155.1.0` 的主应用身份为 `Claude_pzs8sxrjxfjjc!Claude`，包清单确认 `%LOCALAPPDATA%\Claude-3p` 不做文件虚拟化。启动器按应用身份打开此包，不另写包内配置；商店版 ChatGPT `26.1218.6710.0` 仍使用已实现的 Codex 启动路径。使用合成密钥时，隔离面板能分别获取两组本机测试模型，测试网关的 Messages 和 Responses 流式响应已独立验证；两端客户端未启动，模型选择、客户端请求、适用的历史接续及恢复待在隔离桌面实测。
 
+### 第五步：测试打包
+
+A04 真实客户端验收尚未完成。先构建不发布的测试安装包，不把它视为 A04 放行或 A05 通过。Windows x64 使用当前用户 MSI；macOS 在原生 Apple Silicon、Intel 环境分别构建 `.pkg`。[手动打包工作流](../.github/workflows/package.yml)仅保留构建产物，不发布。安装器不安装客户端，不注入或删除用户数据；注入冒烟仍须在隔离桌面实测。
+
+- Windows 11 x64：已用本机 GNU 工具链重建 `anew-0.1.0-windows-x64.msi`。解包到独立目录后核对了二进制和许可证，并验证面板可启动、读取空的隔离配置；53 项 Windows 自动化测试通过。未在当前账号注册安装，CI 的静态 MSVC 构建尚未执行，不计为安装或卸载验收。
+- macOS：按架构生成安装约束，安装器拒绝覆盖已存在的专用目录；卸载脚本核对原包载荷后才删除文件。已在临时目录验证拒绝覆盖、拒绝删除不匹配文件和正常卸载的脚本路径；本机没有 macOS 原生工具，未生成 `.pkg` 或执行真实安装。
+
 ## 4. 参考
 
 - [Magpie 源码](https://github.com/yetone/magpie)：用于第三步的供应商字段、多密钥、模型列表和表单参考；[设置保存实现](https://github.com/yetone/magpie/blob/7259a95485f09471c76727fbbd2cea02aae144ff/internal/settings/settings.go#L4304-L4338)用于参考集中 JSON、只读检查和原子写入。

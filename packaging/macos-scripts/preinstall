@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+case ${3-} in
+    /*) destination=${3%/}/usr/local/libexec/anew ;;
+    *) printf '%s\n' 'Installer did not provide an absolute target volume.' >&2; exit 1 ;;
+esac
+if [ -e "$destination" ] || [ -L "$destination" ]; then
+    printf '%s\n' 'anew install directory already exists; uninstall it before installing this test package.' >&2
+    exit 1
+fi

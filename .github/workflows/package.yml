@@ -1,0 +1,96 @@
+name: Build test installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build Windows x64 and installer
+        shell: pwsh
+        run: |
+          rustup override set stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed.' }
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $build = Join-Path $env:RUNNER_TEMP 'anew-build'
+          cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir $build
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'wix.3.14.1.zip'
+          $tools = Join-Path $env:RUNNER_TEMP 'wix-3.14.1'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/wix/3.14.1/wix.3.14.1.nupkg' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '15D50463C73DCE31FBEA5440AC33AF47E92D54D4188166D207E9E39577B8FE0F') {
+            throw 'Unexpected WiX archive hash.'
+          }
+          Expand-Archive $archive $tools
+          ./packaging/windows.ps1 -WixBin (Join-Path $tools 'tools') -Binary (Join-Path $build 'x86_64-pc-windows-msvc/release/anew.exe')
+      - name: Smoke test install and uninstall on the runner
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem dist/*.msi -File).FullName
+          $exe = Join-Path $env:LOCALAPPDATA 'anew\anew.exe'
+          if (Test-Path -LiteralPath (Split-Path $exe)) { throw 'The test install directory is not empty.' }
+          function Invoke-Installer([string]$operation) {
+            $p = Start-Process msiexec.exe -ArgumentList "$operation `"$msi`" /qn /norestart" -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "Windows Installer $operation exited with $($p.ExitCode)." }
+          }
+          Invoke-Installer '/i'
+          try {
+            $expected = & (Join-Path $env:RUNNER_TEMP 'anew-build/x86_64-pc-windows-msvc/release/anew.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'Built binary failed to report its version.' }
+            $installed = & $exe
+            if ($LASTEXITCODE -ne 0 -or $installed -ne $expected) { throw 'Installed binary failed to report the expected version.' }
+          } finally {
+            Invoke-Installer '/x'
+          }
+          if (Test-Path -LiteralPath (Split-Path $exe)) { throw 'Uninstall did not remove the test install directory.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: anew-windows-x64
+          path: dist/*.msi
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build macOS installer
+        run: |
+          build="$RUNNER_TEMP/anew-build"
+          cargo +stable build --release --locked --target-dir "$build"
+          bash packaging/macos.sh "$build/release/anew"
+      - name: Smoke test install and remove the files on the runner
+        run: |
+          install_dir=/usr/local/libexec/anew
+          test ! -e "$install_dir"
+          test ! -L "$install_dir"
+          if pkgutil --pkg-info io.anew.cli >/dev/null 2>&1; then
+            echo 'An anew package receipt already exists.' >&2
+            exit 1
+          fi
+          sudo installer -pkg dist/*.pkg -target /
+          cmp "$RUNNER_TEMP/anew-build/release/anew" "$install_dir/anew"
+          "$install_dir/anew"
+          cmp LICENSE "$install_dir/LICENSE"
+          bash packaging/uninstall-macos.sh dist/*.pkg
+          test ! -e "$install_dir"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: anew-macos-${{ matrix.arch }}
+          path: dist/*.pkg
+          if-no-files-found: error
