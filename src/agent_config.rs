@@ -284,10 +284,41 @@ impl Store {
         Ok(self.load()?.agents)
     }
 
-    fn verify_revision(&self, agent: Agent, revision: Option<Uuid>) -> EditResult<()> {
+    pub fn verify_revision(&self, agent: Agent, revision: Option<Uuid>) -> EditResult<()> {
         let file = self.load()?;
         check_revision(file.index(agent).map(|index| &file.agents[index]), revision)?;
         Ok(())
+    }
+
+    /// Read the enabled profile at startup.
+    pub(crate) fn harness_profile(&self, agent: Agent) -> ConfigResult<SavedProfile> {
+        Ok(enabled_harness(&self.load()?, agent)?.clone())
+    }
+
+    /// A client helper can read only a currently enabled key of its own Agent.
+    pub(crate) fn harness_credential(&self, agent: Agent, id: Uuid) -> ConfigResult<String> {
+        let file = self.load()?;
+        if !enabled_harness(&file, agent)?.key_ids.contains(&id) {
+            return Err(match agent {
+                Agent::Claude => "此密钥不在当前 Claude Desktop 配置中，请通过 anew 重新启动客户端",
+                Agent::Gpt => "此密钥不在当前 Codex 配置中，请通过 anew 重新启动客户端",
+            });
+        }
+        let scope = file.key_scope.as_deref().ok_or("密钥不属于当前配置目录")?;
+        read_secret(self.credential(scope, id)?)
+    }
+
+    pub(crate) fn canonical_directory(&self) -> ConfigResult<PathBuf> {
+        self.directory
+            .canonicalize()
+            .map_err(|_| "无法解析 Agent 配置目录")
+    }
+
+    pub(crate) fn credential_helper(directory: PathBuf) -> ConfigResult<Self> {
+        if !directory.is_absolute() {
+            return Err("凭据助手需要绝对配置目录");
+        }
+        Ok(Self::new(directory, "anew.agents"))
     }
 
     /// Resolves the exact editor snapshot without opening the system credential vault.
@@ -505,7 +536,7 @@ impl Store {
     }
 
     /// Serializes read-modify-write and credential staging across panel instances.
-    fn lock(&self) -> ConfigResult<File> {
+    pub(crate) fn lock(&self) -> ConfigResult<File> {
         let error = "无法锁定 Agent 配置";
         #[cfg(target_os = "macos")]
         create_config_directory(&self.directory).map_err(|_| error)?;
@@ -727,6 +758,16 @@ impl Store {
     }
 }
 
+fn enabled_harness(file: &ConfigFile, agent: Agent) -> ConfigResult<&SavedProfile> {
+    file.index(agent)
+        .map(|index| &file.agents[index])
+        .filter(|saved| saved.enabled)
+        .ok_or(match agent {
+            Agent::Claude => "请先启用 Claude Desktop 配置",
+            Agent::Gpt => "请先启用 ChatGPT Codex 配置",
+        })
+}
+
 fn os_credential(scope: &str, id: Uuid) -> ConfigResult<Arc<keyring::Entry>> {
     keyring::Entry::new(scope, &id.to_string())
         .map(Arc::new)
@@ -758,7 +799,7 @@ fn config_write_error(error: io::Error) -> &'static str {
     }
 }
 
-fn check_writable(path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn check_writable(path: &std::path::Path) -> io::Result<()> {
     // An atomic replacement could overwrite a read-only file if the directory is writable.
     match OpenOptions::new().write(true).open(path) {
         Ok(file) if file.metadata()?.permissions().readonly() => {
@@ -843,7 +884,7 @@ fn check_config_path(path: &std::path::Path) -> ConfigResult<()> {
 }
 
 #[cfg(not(windows))]
-fn publish_config(
+pub(crate) fn publish_config(
     file: tempfile::NamedTempFile,
     path: &std::path::Path,
 ) -> io::Result<Option<&'static str>> {
@@ -878,7 +919,7 @@ fn sync_replacement(directory: &File, _file: &File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn publish_config(
+pub(crate) fn publish_config(
     file: tempfile::NamedTempFile,
     path: &std::path::Path,
 ) -> io::Result<Option<&'static str>> {
@@ -1086,7 +1127,7 @@ struct UpstreamModel {
 }
 
 /// Defines the canonical provider identity shared by persistence and credential lookup.
-fn provider_url(base_url: &str) -> ConfigResult<Url> {
+pub(crate) fn provider_url(base_url: &str) -> ConfigResult<Url> {
     let mut url = Url::parse(base_url.trim()).map_err(|_| "Base URL 无效")?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if (url.scheme() != "https" && !(url.scheme() == "http" && local))
@@ -2333,6 +2374,50 @@ mod tests {
                 .is_err()
         );
         assert_eq!(disk, fs::read(store.config_path()).unwrap());
+    }
+
+    #[test]
+    fn desktop_credentials_are_limited_to_their_enabled_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let gpt = store
+            .save(fixture_profile(), add_test_key("gpt-fixture"), None)
+            .unwrap()
+            .saved;
+        store.toggle(Agent::Gpt, true).unwrap();
+        let mut profile = fixture_profile();
+        profile.agent = Agent::Claude;
+        let saved = store
+            .save(profile, add_test_key("claude-fixture"), None)
+            .unwrap()
+            .saved;
+        let key = saved.key_ids[0];
+        assert!(store.harness_credential(Agent::Claude, key).is_err());
+        store.toggle(Agent::Claude, true).unwrap();
+        assert_eq!(
+            store.harness_credential(Agent::Claude, key).unwrap(),
+            "claude-fixture"
+        );
+        assert_eq!(
+            store
+                .harness_credential(Agent::Gpt, gpt.key_ids[0])
+                .unwrap(),
+            "gpt-fixture"
+        );
+        assert!(
+            store
+                .harness_credential(Agent::Claude, gpt.key_ids[0])
+                .is_err()
+        );
+        assert!(store.harness_credential(Agent::Gpt, key).is_err());
+        assert!(
+            store
+                .harness_credential(Agent::Claude, Uuid::new_v4())
+                .is_err()
+        );
+        store.toggle(Agent::Claude, false).unwrap();
+        assert!(store.harness_credential(Agent::Claude, key).is_err());
+        assert!(store.harness_profile(Agent::Claude).is_err());
     }
 
     fn fixture_profile() -> Profile {

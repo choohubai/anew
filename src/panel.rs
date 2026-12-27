@@ -540,13 +540,10 @@ mod tests {
             .header("Content-Type", "application/json")
             .send_json(body)
             .unwrap();
-        let status = response.status().as_u16();
-        let body = if status == 403 {
-            Value::Null
-        } else {
-            response.body_mut().read_json().unwrap()
-        };
-        (status, body)
+        (
+            response.status().as_u16(),
+            response.body_mut().read_json().unwrap(),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -568,17 +565,13 @@ mod tests {
                 "keys": {"add": [{"id": Uuid::new_v4(), "secret": "fixture-key-one"},
                                  {"id": Uuid::new_v4(), "secret": "fixture-key-two"}]}
             });
-            assert_eq!(
-                post(
-                    &client,
-                    &origin,
-                    endpoint,
-                    "https://other.invalid",
-                    &request
-                )
-                .0,
-                403
-            );
+            let rejected = client
+                .post(format!("{origin}{endpoint}"))
+                .header("Origin", "https://other.invalid")
+                .header("Content-Type", "application/json")
+                .send("")
+                .unwrap();
+            assert_eq!(rejected.status().as_u16(), 403);
             let duplicate = Uuid::new_v4();
             let first = request["keys"]["add"][0].clone();
             let second = request["keys"]["add"][1].clone();

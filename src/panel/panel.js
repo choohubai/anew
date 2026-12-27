@@ -136,15 +136,6 @@ function agentRow(id, title) {
   edit.setAttribute('aria-label', `编辑 ${title}`);
   edit.addEventListener('click', () => handleOpen(id, title));
   actions.append(toggle, edit);
-  if (saved?.needsRestart) {
-    const restart = element('button', '重启');
-    restart.type = 'button';
-    restart.disabled = true;
-    restart.title = '配置已保存。实际应用和重启将在第四步接入。';
-    restart.setAttribute('aria-label', `重启 ${title}（尚未接入）`);
-    actions.append(restart);
-    details.append(element('span', '待应用', 'pending'));
-  }
   card.append(icon, details, actions);
   return card;
 }

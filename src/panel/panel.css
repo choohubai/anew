@@ -21,7 +21,6 @@ p { color: var(--muted); font-size: 14px; }
 .agent-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 9px; background: #fff; border: 1px solid var(--line); }
 .agent-icon img { width: 25px; height: 25px; }
 .agent-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: end; }
-.pending { display: inline-block; margin-top: 3px; color: var(--accent); font-size: 12px; }
 dialog { width: min(740px, calc(100% - 24px)); max-height: calc(100dvh - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); }
 dialog::backdrop { background: rgb(14 17 32 / 55%); }
 .dialog-top, .section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

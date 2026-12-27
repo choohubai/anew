@@ -1,6 +1,6 @@
 # anew
 
-`anew` 是面向 Windows 和 macOS 的 Rust 项目。本分支处于重写第三步，提供本地 Agent 配置面板。它不是旧版 GPT Switch 的安装包，也不会迁移旧版配置。
+`anew` 是面向 Windows 和 macOS 的 Rust 项目。本分支提供本地 Agent 配置面板，正在验证第四步客户端接入。它不是旧版 GPT Switch 的安装包，也不会迁移旧版配置。
 
 ## 快速上手
 
@@ -31,7 +31,34 @@ cargo run --locked -- panel
 ## 当前范围
 
 - 支持独立编辑 Claude Desktop 与 ChatGPT 的 Agent 配置，获取供应商模型并保存所选模型。重新打开编辑器后，可再次点击「获取模型」查看完整目录。
-- 启用、禁用和保存只更新 `anew` 自己的配置；「待应用」不表示客户端已经生效。当前不会注入或启动 Harness，也不提供代理、安装包或发布流程。
+- 接入目标是 Claude Desktop 和 ChatGPT 桌面应用内的 Codex 标签页，不包括普通 ChatGPT 聊天、Work 或独立 Codex CLI。不提供代理、安装包或发布流程。
+
+### 启动客户端时应用已选模型
+
+面板保存并启用 Agent 配置，不写客户端文件。完全退出目标客户端后，通过 `anew launch` 启动；它会读取当前已启用的配置、写入客户端原生设置，然后发起启动。面板不需要运行，也没有导出或应用按钮。两个适配都需要恰好一把密钥，密钥仍由本机凭据助手从系统库提供。
+
+**Claude Desktop**：使用 [Claude Desktop 的本地配置库](https://claude.com/docs/third-party/claude-desktop/configuration-format#where-claude-desktop-reads-configuration-on-a-device)，参考 [Magpie 的配置应用与历史导入](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/agent/claudedesktop.go#L823-L989)。需要支持本地 3P 配置和凭据助手参数的版本、完整模型 ID 及支持 Anthropic Messages 的网关。Base URL 以 `/v1` 结尾，逐模型上下文选「自动」：上游明确报告 1,000,000 tokens 时启用原生 1M 模式，其余采用 Claude Desktop 自身的上下文规则，不等同于面板显示值。受管配置仍由客户端决定优先级，`anew` 不修改组织策略。
+
+```powershell
+cargo run --locked -- launch claude
+```
+
+启动后的历史接续由 Claude Desktop 原生导入器处理：在 **Settings → Import & export → Import…** 中选择历史并确认。原会话不变，不自动导入插件或其他数据。
+
+**ChatGPT 桌面版 · Codex**：上游需支持 Responses API。启动前写入所选模型和供应商，第一个选中的模型成为默认模型。
+
+- **Windows 商店版**：不设置 `ANEW_CHATGPT_EXE` 或 `ANEW_CODEX_HOME`，直接运行下方命令。参考 [Magpie](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/agent/apprestart_windows.go#L128-L145)，先写桌面 Codex 实际使用的 `config.toml` 和模型目录，再按 `OpenAI.Codex_2p2nqsd0c76g0!App` 启动。目录取 Windows 用户或系统环境中设置的 `CODEX_HOME`，未设置时取 `%USERPROFILE%\.codex`；终端临时设置不会传给商店应用。该配置可能由其他 Codex 客户端共享。anew 不读取登录材料或修改普通 Chat / Work 数据；自定义供应商模式下，客户端可能暂时不显示这些账号视图。
+- **隔离直启**：macOS 或显式指定 Windows 非商店版程序时，设置 `ANEW_CODEX_HOME` 为已存在的独立绝对目录，不可指向桌面 Codex 常用目录或 Agent 配置目录。启动器为子进程设置 `CODEX_HOME`、`CODEX_SQLITE_HOME` 和独立桌面用户数据目录；隔离配置不得另设 `sqlite_home`。
+
+```powershell
+cargo run --locked -- launch gpt
+```
+
+`--import` 仅用于隔离直启，并且只迁移明确指定 UUID 的、隔离库内已存在且未使用的 OpenAI 分页会话。它只改供应商标记，不改消息；商店版启动不迁移默认历史。续聊请求可能把历史发送给所配置的供应商。
+
+**启动范围**：Windows 的 Claude Desktop 直启使用 `ANEW_CLAUDE_EXE`，ChatGPT 非商店版直启使用 `ANEW_CHATGPT_EXE`，均需绝对程序路径；macOS 默认从 `/Applications` 找对应应用，也可明确指定。尚未完成真实客户端的模型请求、安装渠道和历史接续验收。
+
+完全退出客户端后，用 `anew restore claude` 或 `anew restore gpt` 还原。Codex 还原以启动时的目标目录为准；如果改过 Windows 的 `CODEX_HOME`，先设回应用时的值。隔离 Codex 已迁移历史时先用 `anew undo-import gpt`；切换供应商地址或密钥前同样先撤销迁移并还原配置。还原不改动使用自定义供应商新建的会话（重接时需保留原地址和已保存密钥），也不删除 Claude 原生导入器已经复制的会话。客户端的受管策略如果限制供应商或模型目录，仍优先于 `anew` 写入的用户配置。
 
 ## 开发验证
 

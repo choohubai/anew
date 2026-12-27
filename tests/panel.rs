@@ -73,6 +73,22 @@ fn post(client: &ureq::Agent, origin: &str, path: &str, request: &Value) -> (u16
 }
 
 #[test]
+fn panel_has_no_client_operation_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let (_panel, origin) = Panel::start(root.path(), None, None);
+    for path in ["/api/harness/claude-desktop", "/api/harness/codex"] {
+        let response = client()
+            .post(format!("{origin}{path}"))
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .send("")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 404);
+    }
+    assert!(!root.path().join("anew").exists());
+}
+
+#[test]
 fn spawned_model_worker_fetches_catalog_using_an_unsaved_key() {
     let root = tempfile::tempdir().unwrap();
     let (_panel, origin) = Panel::start(root.path(), None, None);
