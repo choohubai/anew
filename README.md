@@ -38,7 +38,7 @@ cargo run --locked -- panel
 在目标系统构建后打包，输出位于 `dist/`。安装包只安装 `anew`、所需程序文件和许可证，不安装或启动 Claude Desktop、ChatGPT，不写入 Agent 配置、密钥或会话，也不修改 PATH。测试包不使用发布签名，不做 macOS 公证。
 
 - **Windows x64**：当前用户 EXE 安装包，不需要管理员权限，仅支持原生 x64（AMD64）Windows。需要 MSVC Rust 工具链及 [NSIS 3](https://nsis.sourceforge.io/Download)；`-MakeNsis` 指向 `makensis.exe`。打包用的 MSVC 二进制静态链接 C 运行库。
-- **macOS**：使用系统自带的 `pkgbuild` 和 `productbuild`，在原生 Apple Silicon 或 Intel 环境分别构建对应的 `.pkg`。程序和许可证都放在 `/usr/local/libexec/anew`，不占用 `/usr/local/bin/anew`；目标目录已存在时拒绝安装。更新测试包前先卸载，并保留原安装包用于核对文件。
+- **macOS**：测试包的最低系统版本设为 macOS 12.3（系统 WebKit 15.4）。在原生 Apple Silicon 或 Intel 环境分别构建对应的 `.dmg`，用 Finder 将 `anew.app` 拖到「应用程序」。DMG 内不含 `.pkg`，无需安装程序或 `sudo`。
 
 Windows（在项目根目录运行）：
 
@@ -58,7 +58,7 @@ $release = '.\target\package-windows\x86_64-pc-windows-msvc\release'
 macOS（仅在构建成功后打包）：
 
 ```bash
-cargo build --release --locked --target-dir target/package-macos && bash packaging/macos.sh target/package-macos/release/anew
+MACOSX_DEPLOYMENT_TARGET=12.3 cargo build --release --locked --features desktop-settings --target-dir target/package-macos && bash packaging/macos.sh target/package-macos/release/anew target/package-macos/release/anew-settings
 ```
 
 [打包工作流](.github/workflows/package.yml)仅在手动触发时构建和保留测试产物，不发布 Release。GitHub 要求工作流先存在于远端默认分支；仅推送到开发分支不能首次触发。也可按上面的命令直接在 Mac 构建。两端实际安装和注入验收仍以[验收记录](docs/rewrite-plan.md)为准。
@@ -71,16 +71,24 @@ Windows 双击 `anew-<版本>-windows-x64-setup.exe`。第一页显示安装目�
 & "$env:LOCALAPPDATA\Programs\anew\anew.exe" panel
 ```
 
-macOS 在终端中运行 `/usr/local/libexec/anew/anew panel`。安装后的 `launch`、`restore` 和 `undo-import` 子命令与源码构建相同，用安装后的程序调用即可。
+macOS 打开 `anew-<版本>-macos-<架构>.dmg`，把 `anew.app` 拖到镜像内的 **Applications**，推出镜像，再从「应用程序」双击 **anew**。设置在系统 WebKit 窗口内打开，不启动终端或默认浏览器；关窗即停止面板服务。请勿直接从镜像中使用应用。`launch`、`restore` 和 `undo-import` 仍由 App 内的 CLI 执行：
+
+```bash
+/Applications/anew.app/Contents/MacOS/anew launch claude
+```
+
+Finder 不读取 `.zshrc` 等 Shell 启动文件。若 `XDG_CONFIG_HOME` 仅在终端里设置，从 Finder 打开的 anew 通常仍使用 `~/.config/anew`。要用默认配置，请在执行上述 CLI 命令时取消终端中的 `XDG_CONFIG_HOME`；要继续用自定义配置，请先退出 Finder 打开的 anew，再从设置了同一绝对路径 `XDG_CONFIG_HOME` 的终端打开设置窗口：
+
+```bash
+/Applications/anew.app/Contents/MacOS/anew-settings
+```
+
+两种路径的配置和系统凭据不会自动合并或迁移。
 
 卸载前，如果曾注入到客户端，先按下文还原配置。客户端的凭据助手引用 `anew` 的绝对路径；直接移除程序不会撤销注入。
 
 - Windows：在「设置 → 应用 → 已安装的应用」卸载 `anew`。
-- macOS：用原安装包执行下方卸载脚本。它先核对安装收据和当前两个文件的内容；有文件被替换、缺失或目录内有额外文件时，不删除任何文件。
-
-```bash
-bash packaging/uninstall-macos.sh /path/to/original-anew-installer.pkg
-```
+- macOS：退出 `anew`，将「应用程序」中的 `anew.app` 移到废纸篓。若另装过旧 `.pkg`，拖拽安装不会移除它；要卸载旧版，先用旧 CLI 还原，然后用[旧包卸载脚本](packaging/uninstall-macos.sh)和原 `.pkg` 核对并移除旧文件。
 
 两端卸载均保留 Agent 配置、系统凭据和会话。
 

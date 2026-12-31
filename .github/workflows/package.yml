@@ -84,28 +84,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Build macOS installer
+      - name: Build macOS disk image
         run: |
           build="$RUNNER_TEMP/anew-build"
-          cargo +stable build --release --locked --target-dir "$build"
-          bash packaging/macos.sh "$build/release/anew"
-      - name: Smoke test install and remove the files on the runner
-        run: |
-          install_dir=/usr/local/libexec/anew
-          test ! -e "$install_dir"
-          test ! -L "$install_dir"
-          if pkgutil --pkg-info io.anew.cli >/dev/null 2>&1; then
-            echo 'An anew package receipt already exists.' >&2
-            exit 1
-          fi
-          sudo installer -pkg dist/*.pkg -target /
-          cmp "$RUNNER_TEMP/anew-build/release/anew" "$install_dir/anew"
-          "$install_dir/anew"
-          cmp LICENSE "$install_dir/LICENSE"
-          bash packaging/uninstall-macos.sh dist/*.pkg
-          test ! -e "$install_dir"
+          MACOSX_DEPLOYMENT_TARGET=12.3 cargo +stable build --release --locked --features desktop-settings --target-dir "$build"
+          bash packaging/macos.sh "$build/release/anew" "$build/release/anew-settings"
+      - name: Verify the mounted image and copied app
+        run: bash packaging/test-macos-dmg.sh dist/*.dmg "$RUNNER_TEMP/anew-build/release"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: anew-macos-${{ matrix.arch }}
-          path: dist/*.pkg
+          path: dist/*.dmg
           if-no-files-found: error
