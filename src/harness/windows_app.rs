@@ -94,7 +94,7 @@ fn package_registered(family: &str) -> Result<bool, ()> {
 fn activate(aumid: &str) -> Result<(), ()> {
     let explorer = wide("explorer.exe");
     let app = wide(&format!(r"shell:AppsFolder\{aumid}"));
-    // Same shell activation as Magpie; no direct EXE or execution alias.
+    // Activate the registered app through the shell, not an EXE or execution alias.
     let result = unsafe {
         ShellExecuteW(
             null_mut(),

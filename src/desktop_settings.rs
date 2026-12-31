@@ -84,12 +84,12 @@ fn configure_webview<'a>(
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny))
 }
 
-/// Owns the WebView and loopback server until the last settings window closes.
+/// Owns the WebView, panel and gateway until the last settings window closes.
 #[cfg(any(windows, target_os = "macos"))]
 fn run() -> Result<(), String> {
     let store = Store::local()?;
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("无法启动面板：{e}"))?;
-    let (url, server) = runtime.block_on(panel::listen(store, 0))?;
+    let (url, server) = runtime.block_on(panel::listen_desktop(store))?;
     let mut events = EventLoopBuilder::<PanelEvent>::with_user_event().build();
     let proxy = events.create_proxy();
     let server_events = proxy.clone();
@@ -115,16 +115,17 @@ fn run() -> Result<(), String> {
         });
     }
     let webview: WebView = platform::webview(&window, &url, proxy)?;
-    #[cfg(target_os = "macos")]
     let mut runtime = Some(runtime);
     let mut result = Ok(());
     #[cfg(target_os = "macos")]
     let mut loaded = false;
     let code = events.run_return(|event, _, flow| match event {
-        #[cfg(target_os = "macos")]
         Event::LoopDestroyed => {
-            // AppKit Quit can exit without returning from the event loop.
-            drop(runtime.take());
+            // Cancel listeners and workers without waiting for blocked upstream reads.
+            // Handle native Quit here because AppKit may not return from the event loop.
+            if let Some(runtime) = runtime.take() {
+                runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            }
         }
         Event::WindowEvent {
             event: WindowEvent::CloseRequested,

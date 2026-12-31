@@ -44,7 +44,7 @@ worker_reply=$(printf '%s' '"Recover"' | XDG_CONFIG_HOME="$work/config" "$bundle
 if [[ ${3:-} == --window ]]; then
     # An imported profile without local credentials exercises the config path without writing to Keychain.
     mkdir "$work/config/anew"
-    printf '%s\n' '{"agents":[{"profile":{"agent":"claude","name":"anew smoke fixture","baseUrl":"https://example.invalid/v1","models":[],"selected":[]},"keyIds":[],"enabled":false,"needsRestart":false}]}' > "$work/config/anew/agents.json"
+    printf '%s\n' '{"agents":[{"profile":{"agent":"claude","name":"anew smoke fixture","baseUrl":"https://example.invalid/v1","models":[{"id":"smoke-model","name":"Smoke Model"}],"selected":[{"id":"smoke-model"}]},"keyIds":[],"enabled":false,"needsRestart":false}]}' > "$work/config/anew/agents.json"
     XDG_CONFIG_HOME="$work/config" swift "$root/packaging/test-macos-window.swift" "$app"
 fi
 rm -r -- "$app"

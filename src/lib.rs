@@ -2,6 +2,7 @@ pub mod agent_config;
 mod claude;
 mod client_files;
 mod codex;
+mod gateway;
 mod harness;
 pub mod panel;
 
@@ -25,18 +26,19 @@ pub fn cli() -> ExitCode {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(claude::CREDENTIAL_COMMAND) => match (args.next(), args.next(), args.next()) {
-            (Some(directory), Some(key), None) => {
-                claude::credential(directory.into(), &key).map_err(EditError::from)
+        Some(claude::CREDENTIAL_COMMAND) => match (args.next(), args.next()) {
+            (Some(directory), None) => {
+                claude::credential(directory.into()).map_err(EditError::from)
             }
-            _ => Err("Claude Desktop 凭据助手参数无效".into()),
+            _ => Err("Claude Desktop 网关凭据助手参数无效".into()),
         },
-        Some(codex::CREDENTIAL_COMMAND) => match (args.next(), args.next(), args.next()) {
-            (Some(directory), Some(key), None) => {
-                codex::credential(directory.into(), &key).map_err(EditError::from)
-            }
-            _ => Err("Codex 凭据助手参数无效".into()),
+        Some(codex::CREDENTIAL_COMMAND) => match (args.next(), args.next()) {
+            (Some(directory), None) => codex::credential(directory.into()).map_err(EditError::from),
+            _ => Err("Codex 网关凭据助手参数无效".into()),
         },
+        Some("--claude-desktop-credential" | "--codex-credential") => {
+            Err("供应商直连已移除，请通过 anew launch 重新应用本地网关配置".into())
+        }
         Some("launch") => harness::launch(args),
         Some("restore") => harness::restore(args),
         Some("undo-import") => harness::undo_import(args),

@@ -20,18 +20,21 @@ cargo run --locked -- panel
 
 在浏览器打开终端打印的本机 URL。默认使用系统分配的端口；也可以在 `panel` 后指定端口。面板仅监听本机，终端按 Ctrl+C 停止。
 
-从首页选择要编辑的 Agent，输入供应商名称、Base URL 和 API 密钥，点击「获取模型」。每个 Agent 最多保存 16 把密钥、选择 64 个模型；每次返回的供应商目录最多 512 个模型。勾选模型后，可以保留自动上下文值，或手动固定为 274K、512K 或 1024K。
+在「供应商」页点击「添加供应商」，填写名称、Base URL 和 API 密钥，再点击「获取模型」。每个供应商可保存 16 把密钥、选择 64 个模型；上游目录每次最多返回 512 个模型。模型支持自动上下文（上游值优先，缺省 274K）和手动档位（274K、512K、1024K）。「自动压缩触发阈值」是上下文使用百分比（1–100），例如填 80 表示达到 80% 时触发；留空表示沿用客户端默认。本阶段只保存阈值，不应用到客户端。
+
+在「Agent」页编辑 Claude Desktop 或 ChatGPT（Codex），按供应商分组勾选要注入的模型。每个 Agent 最多选 64 个模型；不同供应商的同名模型可分别选择。设置页不启动或注入客户端。
 
 保存后配置会从本地文件重新读取；面板不显示保存路径。API 密钥只存系统凭据库，不写入 JSON。将配置复制或移动到另一个配置目录，或者打开仍使用旧版凭据引用的文件时，供应商和已选模型会保留，但需重新输入密钥并启用。不会读取或删除旧目录或旧版凭据。
 
-没有可用凭据时不能启用：系统库中已不存在的密钥需要重新输入，暂时不可读的凭据会明确报错。读取旧版 `anew` 配置时，只保留已选模型的元数据；超出新版保存限制的选择不会自动删除，需在面板调整后再保存。供应商返回不完整目录时，未确认的已选模型会单列，不会被自动取消。
+没有可用凭据时不能启用：系统库中已不存在的密钥需要重新输入，暂时不可读的凭据会明确报错。读取旧版 `anew` 配置时，只保留已选模型的元数据；超出新版保存限制的选择不会自动删除，需在面板调整后再保存。供应商返回不完整目录时，未确认的已选模型会单列，不会被自动取消。供应商下架单个模型时，已有 Agent 引用会标为不可用，请在 Agent 页调整。编辑供应商时可选择「移除供应商」，确认后会一起清除该供应商的本地密钥和两个 Agent 对其模型的引用；没有剩余模型的 Agent 会禁用。Agent 页检测到选模变化时提示退出客户端；有可用配置时，使用 `anew launch` 重新启动以应用。
 
 如果另一窗口先保存，面板会保留当前草稿。读取最新版后，可采用最新版，也可保留当前草稿、核对变化后手动保存。面板不会自动覆盖其他窗口的改动。
 
 ## 当前范围
 
-- 支持独立编辑 Claude Desktop 与 ChatGPT 的 Agent 配置，获取供应商模型并保存所选模型。重新打开编辑器后，可再次点击「获取模型」查看完整目录。
-- 接入目标是 Claude Desktop 和 ChatGPT 桌面应用内的 Codex 标签页，不包括普通 ChatGPT 聊天、Work 或独立 Codex CLI。不提供代理或自动发布。
+- Claude Desktop 和 ChatGPT（Codex）只连接本机网关。网关按选中的模型转发到对应供应商，不直连、不切换供应商，也不做协议转换。
+- 桌面 App 启动时开启网关，退出时关闭。左侧底部绿色表示已监听，并显示实际地址；红色表示未启动。浏览器模式 `anew panel` 不启动网关。
+- 接入目标是 Claude Desktop 和 ChatGPT 桌面应用内的 Codex 标签页，不包括普通 ChatGPT 聊天、Work 或独立 Codex CLI。不提供自动发布。
 
 ## 安装包（测试版）
 
@@ -94,9 +97,9 @@ Finder 不读取 `.zshrc` 等 Shell 启动文件。若 `XDG_CONFIG_HOME` 仅在�
 
 ### 启动客户端时应用已选模型
 
-面板保存并启用 Agent 配置，不写客户端文件。完全退出目标客户端后，通过 `anew launch` 启动；它会读取当前已启用的配置、写入客户端原生设置，然后发起启动。面板不需要运行，也没有导出或应用按钮。两个适配都需要恰好一把密钥，密钥仍由本机凭据助手从系统库提供。
+面板保存并启用 Agent 配置，不写客户端文件。保持 `anew` 桌面 App 运行，确认左下角网关状态为绿色。完全退出目标客户端后，通过 `anew launch` 启动；只有已保存的地址上运行着当前配置的网关，且每个已选供应商恰好有一把可读密钥，才会写入客户端配置并发起启动。若在浏览器面板改过地址，请先到桌面 App 应用监听设置。客户端凭据助手只提供本地网关令牌，不提供上游密钥。网关未监听时客户端请求失败，不直连供应商。当前每个参与转发的供应商需配置恰好一把密钥；模型目录仍支持用多把密钥获取。网关监听地址改变后，请重新通过 `anew launch` 应用新地址。
 
-**Claude Desktop**：使用 [Claude Desktop 的本地配置库](https://claude.com/docs/third-party/claude-desktop/configuration-format#where-claude-desktop-reads-configuration-on-a-device)，参考 [Magpie 的配置应用与历史导入](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/agent/claudedesktop.go#L823-L989)。需要支持本地 3P 配置和凭据助手参数的版本、完整模型 ID 及支持 Anthropic Messages 的网关。Base URL 以 `/v1` 结尾，逐模型上下文选「自动」：上游明确报告 1,000,000 tokens 时启用原生 1M 模式，其余采用 Claude Desktop 自身的上下文规则，不等同于面板显示值。受管配置仍由客户端决定优先级，`anew` 不修改组织策略。
+**Claude Desktop**：使用 [Claude Desktop 的本地配置库](https://claude.com/docs/third-party/claude-desktop/configuration-format#where-claude-desktop-reads-configuration-on-a-device)。需要支持本地 3P 配置和凭据助手参数的版本，以及支持 Anthropic Messages 的上游。逐模型上下文选「自动」：上游明确报告 1,000,000 tokens 时启用原生 1M 模式，其余采用 Claude Desktop 自身的上下文规则，不等同于面板显示值。受管配置仍由客户端决定优先级，`anew` 不修改组织策略。
 
 ```powershell
 cargo run --locked -- launch claude
@@ -104,9 +107,9 @@ cargo run --locked -- launch claude
 
 启动后的历史接续由 Claude Desktop 原生导入器处理：在 **Settings → Import & export → Import…** 中选择历史并确认。原会话不变，不自动导入插件或其他数据。
 
-**ChatGPT 桌面版 · Codex**：上游需支持 Responses API。启动前写入所选模型和供应商，第一个选中的模型成为默认模型。
+**ChatGPT 桌面版 · Codex**：上游需支持 Responses API。启动前写入所选模型以及本地网关配置，第一个选中的模型成为默认模型。
 
-- **Windows 商店版**：不设置 `ANEW_CHATGPT_EXE` 或 `ANEW_CODEX_HOME`，直接运行下方命令。参考 [Magpie](https://github.com/yetone/magpie/blob/4aa7852b1b9164be200677baa11d76b13ba53162/internal/agent/apprestart_windows.go#L128-L145)，先写桌面 Codex 实际使用的 `config.toml` 和模型目录，再按 `OpenAI.Codex_2p2nqsd0c76g0!App` 启动。目录取 Windows 用户或系统环境中设置的 `CODEX_HOME`，未设置时取 `%USERPROFILE%\.codex`；终端临时设置不会传给商店应用。该配置可能由其他 Codex 客户端共享。anew 不读取登录材料或修改普通 Chat / Work 数据；自定义供应商模式下，客户端可能暂时不显示这些账号视图。
+- **Windows 商店版**：不设置 `ANEW_CHATGPT_EXE` 或 `ANEW_CODEX_HOME`，直接运行下方命令。先写桌面 Codex 实际使用的 `config.toml` 和模型目录，再按 `OpenAI.Codex_2p2nqsd0c76g0!App` 启动。目录取 Windows 用户或系统环境中设置的 `CODEX_HOME`，未设置时取 `%USERPROFILE%\.codex`；终端临时设置不会传给商店应用。该配置可能由其他 Codex 客户端共享。anew 不读取登录材料或修改普通 Chat / Work 数据；自定义供应商模式下，客户端可能暂时不显示这些账号视图。
 - **隔离直启**：macOS 或显式指定 Windows 非商店版程序时，设置 `ANEW_CODEX_HOME` 为已存在的独立绝对目录，不可指向桌面 Codex 常用目录或 Agent 配置目录。启动器为子进程设置 `CODEX_HOME`、`CODEX_SQLITE_HOME` 和独立桌面用户数据目录；隔离配置不得另设 `sqlite_home`。
 
 ```powershell
@@ -117,7 +120,7 @@ cargo run --locked -- launch gpt
 
 **启动范围**：Windows 的官方 Claude Desktop MSIX（`Claude_pzs8sxrjxfjjc!Claude`，且包清单将 `Claude-3p` 排除在文件虚拟化之外）按应用身份启动，写入 `%LOCALAPPDATA%\Claude-3p`，不直接运行包内 EXE。非打包版 Claude Desktop 和非商店版 ChatGPT 分别使用绝对程序路径 `ANEW_CLAUDE_EXE` 和 `ANEW_CHATGPT_EXE`；macOS 默认从 `/Applications` 找对应应用，也可明确指定。尚未完成真实客户端的模型请求、安装渠道和历史接续验收。
 
-完全退出客户端后，用 `anew restore claude` 或 `anew restore gpt` 还原。Codex 还原以启动时的目标目录为准；如果改过 Windows 的 `CODEX_HOME`，先设回应用时的值。隔离 Codex 已迁移历史时先用 `anew undo-import gpt`；切换供应商地址或密钥前同样先撤销迁移并还原配置。还原不改动使用自定义供应商新建的会话（重接时需保留原地址和已保存密钥），也不删除 Claude 原生导入器已经复制的会话。客户端的受管策略如果限制供应商或模型目录，仍优先于 `anew` 写入的用户配置。
+完全退出客户端后，用 `anew restore claude` 或 `anew restore gpt` 还原。Codex 还原以启动时的目标目录为准；如果改过 Windows 的 `CODEX_HOME`，先设回应用时的值。隔离 Codex 已迁移历史时先用 `anew undo-import gpt`。从旧版直连切到网关前，也请先用旧版本撤销历史迁移并还原配置；已经采用本地网关后，供应商地址或密钥变更不改变 Codex 的网关身份。还原不改动使用自定义供应商新建的会话，也不删除 Claude 原生导入器已经复制的会话。客户端的受管策略如果限制供应商或模型目录，仍优先于 `anew` 写入的用户配置。
 
 ## 开发验证
 

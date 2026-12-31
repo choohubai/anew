@@ -89,38 +89,113 @@ fn panel_has_no_client_operation_routes() {
 }
 
 #[test]
-fn spawned_model_worker_fetches_catalog_using_an_unsaved_key() {
+fn gateway_settings_persist_without_changing_agent_config_or_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let (panel, origin) = Panel::start(root.path(), None, None);
+    let client = client();
+    let read_gateway = |origin: &str| -> Value {
+        let mut response = client.get(format!("{origin}/api/gateway")).call().unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        response.body_mut().read_json().unwrap()
+    };
+    let path = root.path().join("anew/gateway.json");
+    let defaults = read_gateway(&origin);
+    assert_eq!(
+        defaults,
+        json!({"settings":{"host":"127.0.0.1","port":47123},"revision":null})
+    );
+    assert!(!path.exists());
+
+    // A currently occupied port is valid to save: this endpoint does not start a listener.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let edit = json!({"settings":{"host":"127.0.0.1","port":port},"revision":null});
+    let (status, reply) = post(&client, &origin, "/api/gateway", &edit);
+    assert_eq!(status, 200, "{reply}");
+    let saved = &reply["saved"];
+    assert_eq!(saved["settings"], edit["settings"]);
+    assert!(saved["revision"].is_string());
+    let contents = std::fs::read(&path).unwrap();
+    assert_eq!(
+        post(&client, &origin, "/api/gateway", saved).1["saved"],
+        *saved
+    );
+    assert_eq!(post(&client, &origin, "/api/gateway", &edit).0, 409);
+    for settings in [
+        json!({"host":"localhost","port":port}),
+        json!({"host":"127.0.0.1","port":1023}),
+    ] {
+        let invalid = json!({"settings":settings,"revision":saved["revision"]});
+        assert_eq!(post(&client, &origin, "/api/gateway", &invalid).0, 400);
+    }
+    for host in ["0.0.0.0", "192.168.1.10"] {
+        let invalid = json!({"settings":{"host":host,"port":port},"revision":saved["revision"]});
+        let (code, error) = post(&client, &origin, "/api/gateway", &invalid);
+        assert_eq!(code, 400);
+        assert!(error["error"].as_str().unwrap().contains("IPv4 回环地址"));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), contents);
+    assert!(!root.path().join("anew/agents.json").exists());
+    assert!(!root.path().join("anew/agents-credentials.json").exists());
+    drop(panel);
+    let (_panel, new_origin) = Panel::start(root.path(), None, None);
+    assert_eq!(read_gateway(&new_origin), *saved);
+
+    // The old browser writer could persist a non-loopback address. It must stay editable.
+    let mut legacy = saved.clone();
+    legacy["settings"]["host"] = json!("0.0.0.0");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(read_gateway(&new_origin), legacy);
+    let (code, repaired) = post(&client, &new_origin, "/api/gateway", saved);
+    assert_eq!(code, 200);
+    assert_eq!(read_gateway(&new_origin), repaired["saved"]);
+    assert_eq!(repaired["saved"]["settings"], saved["settings"]);
+
+    std::fs::write(&path, b"broken").unwrap();
+    assert_eq!(post(&client, &new_origin, "/api/gateway", saved).0, 400);
+    assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+}
+
+#[test]
+fn spawned_supplier_catalog_worker_uses_bearer_without_an_agent() {
     let root = tempfile::tempdir().unwrap();
     let (_panel, origin) = Panel::start(root.path(), None, None);
-
     let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let request = json!({
-        "agent":"gpt",
-        "baseUrl":format!("http://{}", upstream.server_addr()),
-        "keys":{"add":[{"id":Uuid::new_v4(), "secret":"synthetic-test-key"}]}
-    });
+
     std::thread::scope(|scope| {
         let fixture = scope.spawn(|| {
-            let call = upstream
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap()
+            for _ in 0..2 {
+                let call = upstream
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(call.url(), "/v1/models");
+                assert!(call.headers().iter().any(|header| {
+                    header.field.equiv("Authorization")
+                        && header.value.as_str() == "Bearer synthetic-test-key"
+                }));
+                assert!(call.headers().iter().all(|header| {
+                    !header.field.equiv("x-api-key") && !header.field.equiv("anthropic-version")
+                }));
+                call.respond(tiny_http::Response::from_string(
+                    r#"{"data":[{"id":"fixture-model","context_length":200000}]}"#,
+                ))
                 .unwrap();
-            assert_eq!(call.url(), "/v1/models");
-            assert!(call.headers().iter().any(|header| {
-                header.field.equiv("Authorization")
-                    && header.value.as_str() == "Bearer synthetic-test-key"
-            }));
-            call.respond(tiny_http::Response::from_string(
-                r#"{"data":[{"id":"fixture-model","context_length":200000}]}"#,
-            ))
-            .unwrap();
+            }
         });
-        let (status, body) = post(&client(), &origin, "/api/models", &request);
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["models"][0]["id"], "fixture-model");
-        assert_eq!(body["models"][0]["upstreamContext"], 200000);
-        assert_eq!(body["successfulKeys"], 1);
-        assert_eq!(body["failures"], json!([]));
+        for _ in 0..2 {
+            let request = json!({
+                "id":Uuid::new_v4(),
+                "baseUrl":format!("http://{}", upstream.server_addr()),
+                "keys":{"add":[{"id":Uuid::new_v4(), "secret":"synthetic-test-key"}]}
+            });
+            let (status, body) = post(&client(), &origin, "/api/models", &request);
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["models"][0]["id"], "fixture-model");
+            assert_eq!(body["models"][0]["upstreamContext"], 200000);
+            assert_eq!(body["successfulKeys"], 1);
+            assert_eq!(body["failures"], json!([]));
+        }
         fixture.join().unwrap();
     });
     assert!(!root.path().join("anew").exists());
@@ -133,7 +208,7 @@ fn real_model_workers_release_both_slots_on_timeout() {
     let (_panel, origin) = Panel::start(root.path(), Some(3_000), None);
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
-    let input = json!({"agent":"gpt", "baseUrl":format!("http://{}", upstream.local_addr().unwrap()),
+    let input = json!({"id":Uuid::new_v4(), "baseUrl":format!("http://{}", upstream.local_addr().unwrap()),
         "keys":{"add":[{"id":Uuid::new_v4(), "secret":"timeout-fixture-key"}]}});
     let accept = || {
         let end = std::time::Instant::now() + Duration::from_secs(6);

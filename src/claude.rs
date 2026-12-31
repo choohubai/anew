@@ -1,17 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use uuid::Uuid;
-
 use crate::{
-    agent_config::{
-        Agent, ConfigResult, EditResult, SavedProfile, Store, check_writable, provider_url,
-    },
+    agent_config::{Agent, ConfigResult, EditResult, HarnessProfile, Store, check_writable},
     client_files::{lock, read, remove, replace},
 };
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
-pub const CREDENTIAL_COMMAND: &str = "--claude-desktop-credential";
+pub const CREDENTIAL_COMMAND: &str = "--claude-gateway-credential";
 
 const ID: &str = "0c01f2a8-e779-4674-9f0f-616e65773370";
 const PROFILE: &str = "0c01f2a8-e779-4674-9f0f-616e65773370.json";
@@ -30,7 +26,8 @@ struct ClaudeDesktopConfig {
     inference_credential_kind: String,
     #[cfg_attr(windows, serde(rename = "inferenceCredentialHelperWindows"))]
     inference_credential_helper: String,
-    inference_credential_helper_args: [String; 3],
+    // Keep the old array readable so previously owned configurations can be replaced or restored.
+    inference_credential_helper_args: Vec<String>,
     model_discovery_enabled: bool,
     inference_models: Vec<DesktopModel>,
     claude_ai_import: HistoryImport,
@@ -74,6 +71,7 @@ struct Change {
     pending_profile: Option<ClaudeDesktopConfig>,
 }
 
+/// Writes native settings that address only the local gateway before starting Claude Desktop.
 pub fn launch<T>(
     store: &Store,
     home: &Path,
@@ -81,10 +79,10 @@ pub fn launch<T>(
     start: impl FnOnce() -> ConfigResult<T>,
 ) -> EditResult<T> {
     let _instance = store.lock()?;
-    let saved = store.harness_profile(Agent::Claude)?;
+    let saved = crate::gateway::launch_profile(store, Agent::Claude)?;
     let exe = std::env::current_exe().map_err(|_| "无法定位凭据助手")?;
     let profile = project(&saved, &exe, &store.canonical_directory()?)?;
-    store.harness_credential(Agent::Claude, saved.key_ids[0])?;
+    store.ensure_gateway_token(Agent::Claude)?;
     ensure_directory(home, true)?;
     let _target = lock(&home.join("anew-claude.lock"), true)?;
     check_closed()?;
@@ -294,48 +292,21 @@ fn restore_in(home: &Path, library: &Path) -> ConfigResult<()> {
     remove(home, RECORD, Some(&record))
 }
 
+/// Projects a local gateway origin and a supplier-qualified model catalog.
 fn project(
-    saved: &SavedProfile,
+    saved: &HarnessProfile,
     executable: &Path,
     directory: &Path,
 ) -> ConfigResult<ClaudeDesktopConfig> {
-    let [key] = saved.key_ids.as_slice() else {
-        return Err("Claude Desktop 配置需要恰好一把密钥，不会自动选择或轮换密钥");
-    };
-    let profile = &saved.profile;
-    if profile.selected.is_empty() {
-        return Err("请先保存至少一个已选模型");
-    }
-    let base = provider_url(&profile.base_url)?;
-    let gateway = base
-        .as_str()
-        .strip_suffix("/v1")
-        .filter(|root| !root.ends_with('/'))
-        .ok_or("Claude Desktop 会追加 /v1/messages，当前 Base URL 必须以单个 /v1 结尾")?;
-    let mut inference_models = Vec::with_capacity(profile.selected.len());
-    for choice in &profile.selected {
-        if choice.context_override.is_some() {
+    let mut inference_models = Vec::with_capacity(saved.models.len());
+    for model in &saved.models {
+        if model.context_override.is_some() {
             return Err("Claude Desktop 不支持所选的逐模型上下文覆盖，请将所选模型改为自动");
         }
-        if choice
-            .id
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-            || ["sonnet", "opus", "haiku", "fable", "mythos"]
-                .iter()
-                .any(|tier| choice.id.eq_ignore_ascii_case(tier))
-        {
-            return Err("请选用供应商的完整模型 ID，不能使用裸模型档位别名");
-        }
-        let model = profile
-            .models
-            .iter()
-            .find(|model| model.id == choice.id)
-            .ok_or("已选模型不在保存的模型列表中")?;
         // Native Claude Desktop can express 1M, not arbitrary token counts.
         let one_million = model.upstream_context == Some(1_000_000);
         inference_models.push(DesktopModel {
-            name: choice.id.clone(),
+            name: model.alias.clone(),
             label_override: model.name.clone(),
             supports_1m: one_million,
             prefer_1m: one_million,
@@ -355,18 +326,14 @@ fn project(
     Ok(ClaudeDesktopConfig {
         deployment_mode: "3p".into(),
         inference_provider: "gateway".into(),
-        inference_gateway_base_url: gateway.into(),
-        inference_gateway_auth_scheme: "x-api-key".into(), // Same scheme as Claude model discovery.
+        inference_gateway_base_url: format!("http://{}", saved.address),
+        inference_gateway_auth_scheme: "x-api-key".into(),
         inference_credential_kind: "helper-script".into(),
         inference_credential_helper: executable.into(),
-        inference_credential_helper_args: [
-            CREDENTIAL_COMMAND.into(),
-            directory.into(),
-            key.to_string(),
-        ],
+        inference_credential_helper_args: vec![CREDENTIAL_COMMAND.into(), directory.into()],
         model_discovery_enabled: false,
         inference_models,
-        // As in Magpie, let the native importer offer a user-reviewed copy.
+        // Let the native importer offer a user-reviewed copy.
         // Automatic 3P import is broader than history (e.g. scheduled tasks).
         claude_ai_import: HistoryImport {
             enabled: true,
@@ -375,9 +342,9 @@ fn project(
     })
 }
 
-pub fn credential(directory: PathBuf, key: &str) -> ConfigResult<()> {
-    let key = Uuid::parse_str(key).map_err(|_| "凭据引用无效")?;
-    let token = Store::credential_helper(directory)?.harness_credential(Agent::Claude, key)?;
+/// Emits the local Claude gateway token in the native helper format.
+pub fn credential(directory: PathBuf) -> ConfigResult<()> {
+    let token = Store::credential_helper(directory)?.gateway_token(Agent::Claude)?;
     #[derive(Serialize)]
     struct HelperReply<'a> {
         token: &'a str,
@@ -395,7 +362,8 @@ pub fn credential(directory: PathBuf, key: &str) -> ConfigResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_config::{Model, Profile, Selection};
+    use crate::agent_config::{HarnessModel, Model, Profile, Selection};
+    use uuid::Uuid;
 
     fn profile() -> Profile {
         Profile {
@@ -415,6 +383,7 @@ mod tests {
                 .map(|id| Selection {
                     id: id.into(),
                     context_override: None,
+                    compact_percent: None,
                 })
                 .collect(),
         }
@@ -458,6 +427,8 @@ mod tests {
             .is_err()
         );
         assert!(!library.join(PROFILE).exists());
+        let _gateway = crate::gateway::test_listener(&store);
+        let address = store.gateway().unwrap().settings.address();
         let saved = store
             .set_enabled(Agent::Claude, true, Some(first.revision))
             .unwrap()
@@ -485,29 +456,30 @@ mod tests {
                 assert_eq!(mode["deploymentMode"], "3p");
                 assert_eq!(
                     current["inferenceGatewayBaseUrl"],
-                    "https://demo.invalid/team"
+                    format!("http://{address}")
                 );
                 assert_eq!(current["inferenceGatewayAuthScheme"], "x-api-key");
-                assert_eq!(
-                    current["inferenceModels"],
-                    json!([
-                        {"name":"claude-opus-4-8", "labelOverride":"claude-opus-4-8"},
-                        {"name":"claude-sonnet-5", "labelOverride":"claude-sonnet-5"}
-                    ])
-                );
+                let models = current["inferenceModels"].as_array().unwrap();
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[0]["labelOverride"], "fixture / claude-opus-4-8");
+                assert_eq!(models[1]["labelOverride"], "fixture / claude-sonnet-5");
+                assert!(models.iter().all(|model| {
+                    model["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("anthropic/anew-")
+                }));
+                assert_ne!(models[0]["name"], models[1]["name"]);
                 assert_eq!(
                     current["claudeAiImport"],
-                    json!({"enabled":true, "bannerBehavior":"detect"})
+                    json!({"enabled":true,"bannerBehavior":"detect"})
                 );
-                assert_eq!(
-                    current["inferenceCredentialHelperArgs"][2],
-                    saved.key_ids[0].to_string()
-                );
-                assert!(
-                    !String::from_utf8(raw.unwrap())
-                        .unwrap()
-                        .contains("test-only-token")
-                );
+                let args = current["inferenceCredentialHelperArgs"].as_array().unwrap();
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], CREDENTIAL_COMMAND);
+                let raw = String::from_utf8(raw.unwrap()).unwrap();
+                assert!(!raw.contains("demo.invalid"));
+                assert!(!raw.contains(&store.gateway_token(Agent::Claude).unwrap()));
                 Ok(())
             },
         )
@@ -527,7 +499,10 @@ mod tests {
             || Ok(()),
             || {
                 let (_, current) = object(&library, PROFILE).unwrap();
-                assert_eq!(current["inferenceModels"][0]["name"], "claude-sonnet-5");
+                assert_eq!(
+                    current["inferenceModels"][0]["labelOverride"],
+                    "fixture / claude-sonnet-5"
+                );
                 Ok(())
             },
         )
@@ -551,62 +526,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_values_that_do_not_map_to_desktop_without_changing_them() {
-        let mut saved = SavedProfile {
-            profile: Profile {
-                agent: Agent::Claude,
+    fn projects_native_one_million_mode_and_rejects_arbitrary_overrides() {
+        let mut saved = HarnessProfile {
+            address: "127.0.0.1:47124".parse().unwrap(),
+            models: vec![HarnessModel {
+                alias: "anthropic/anew-example".into(),
                 name: "fixture".into(),
-                base_url: "https://demo.invalid/v1".into(),
-                models: vec![Model {
-                    id: "claude-sonnet-5".into(),
-                    name: "fixture".into(),
-                    upstream_context: Some(200_000),
-                }],
-                selected: vec![Selection {
-                    id: "claude-sonnet-5".into(),
-                    context_override: None,
-                }],
-            },
-            key_ids: vec![Uuid::new_v4()],
-            enabled: true,
-            needs_restart: true,
-            revision: Uuid::new_v4(),
+                upstream_context: Some(1_000_000),
+                context_override: None,
+            }],
         };
         let executable = std::env::current_exe().unwrap();
         let config = project(&saved, &executable, executable.parent().unwrap()).unwrap();
-        assert_eq!(config.inference_gateway_base_url, "https://demo.invalid");
-        assert_eq!(config.inference_models[0].name, "claude-sonnet-5");
-        assert!(!config.inference_models[0].supports_1m);
-        saved.profile.selected[0].id = "vendor/sonnet-route".into();
-        saved.profile.models[0].id = "vendor/sonnet-route".into();
-        saved.profile.models[0].upstream_context = Some(1_000_000);
-        let config = project(&saved, &executable, executable.parent().unwrap()).unwrap();
+        assert_eq!(config.inference_gateway_base_url, "http://127.0.0.1:47124");
         assert_eq!(
             serde_json::to_value(&config.inference_models[0]).unwrap(),
-            json!({"name":"vendor/sonnet-route", "labelOverride":"fixture", "supports1m":true, "prefer1m":true})
+            json!({"name":"anthropic/anew-example","labelOverride":"fixture","supports1m":true,"prefer1m":true})
         );
-        saved.profile.selected[0].context_override = Some(274_000);
+        saved.models[0].context_override = Some(274_000);
         assert!(
             matches!(project(&saved, &executable, executable.parent().unwrap()), Err(reason) if reason.contains("上下文"))
-        );
-        saved.profile.selected[0].context_override = None;
-        saved.key_ids.push(Uuid::new_v4());
-        assert!(
-            matches!(project(&saved, &executable, executable.parent().unwrap()), Err(reason) if reason.contains("一把密钥"))
-        );
-        saved.key_ids.pop();
-        saved.profile.base_url = "https://demo.invalid/team/api".into();
-        assert!(
-            matches!(project(&saved, &executable, executable.parent().unwrap()), Err(reason) if reason.contains("/v1"))
-        );
-        saved.profile.base_url = "https://demo.invalid/team/v1".into();
-        saved.profile.selected[0].id = "sonnet".into();
-        assert!(
-            matches!(project(&saved, &executable, executable.parent().unwrap()), Err(reason) if reason.contains("模型 ID"))
-        );
-        saved.profile.selected.clear();
-        assert!(
-            matches!(project(&saved, &executable, executable.parent().unwrap()), Err(reason) if reason.contains("已选模型"))
         );
     }
 }

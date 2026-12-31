@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>anew · Agent 配置</title>
+  <title>anew 设置</title>
   <link rel="stylesheet" href="/panel.css">
   <script src="/panel.js" defer></script>
 </head>
@@ -11,36 +11,86 @@
   <div class="layout">
     <aside class="sidebar">
       <div class="brand"><span class="mark" aria-hidden="true">a</span><strong>anew</strong></div>
-      <nav aria-label="主菜单"><button type="button" id="agent-menu" aria-current="page">Agent</button><button type="button" id="proxy-menu">代理</button></nav>
+      <nav aria-label="主菜单"><button type="button" id="supplier-menu">供应商</button><button type="button" id="agent-menu" aria-current="page">Agent</button><button type="button" id="proxy-menu">代理</button><button type="button" id="gateway-menu">网关</button></nav>
+      <p id="gateway-indicator" class="gateway-indicator" role="status" data-running="false">网关未启动</p>
     </aside>
     <main>
-      <h1 id="page-title">Agent</h1>
+      <div class="page-heading"><h1 id="page-title">Agent</h1><button id="add-supplier" class="primary" type="button" hidden>＋ 添加供应商</button></div>
       <p id="home-status" role="status"></p>
       <div id="profiles" class="agent-list"></div>
+      <div id="suppliers" class="agent-list" hidden></div>
       <p id="proxy-page" class="empty" hidden>代理功能暂未开放。</p>
+      <form id="gateway-page" class="settings-card" hidden>
+        <section aria-labelledby="gateway-listener">
+          <h2 id="gateway-listener">监听设置</h2>
+          <p>桌面 App 启动时自动监听，可保存并重启以应用修改。客户端只通过本机网关访问所选供应商；网关未启动时不会直连。</p>
+          <p id="gateway-running" role="status"></p>
+          <fieldset id="gateway-fields" disabled>
+            <label class="field"><span>监听地址</span><input id="gateway-host" required autocomplete="off" spellcheck="false"></label>
+            <label class="field"><span>监听端口</span><input id="gateway-port" type="number" min="1024" max="65535" step="1" required></label>
+          </fieldset>
+        </section>
+        <footer>
+          <p id="gateway-status" role="status"></p>
+          <div class="agent-actions">
+            <button id="gateway-reload" type="button" hidden>重新读取</button>
+            <button id="gateway-save" type="submit" class="primary" disabled>保存配置</button>
+          </div>
+        </footer>
+      </form>
     </main>
   </div>
   <dialog id="profile-dialog" aria-labelledby="editor-title">
-    <header class="dialog-top"><h2 id="editor-title">编辑 Agent</h2><button type="button" id="close-editor" aria-label="关闭编辑">×</button></header>
+    <header class="dialog-top"><h2 id="editor-title">编辑供应商</h2><button type="button" id="close-editor" aria-label="关闭编辑">×</button></header>
     <form id="editor" autocomplete="off">
         <fieldset id="fields">
           <section aria-labelledby="general"><h2 id="general">基本信息</h2>
-            <label class="field"><span>名称</span><input id="name" required placeholder="例如：我的 Claude"></label>
+            <label class="field"><span>名称</span><input id="name" required placeholder="例如：我的供应商"></label>
             <label class="field"><span>Base URL</span><input id="base-url" type="url" required placeholder="https://example.com/v1"></label>
           </section>
           <section aria-labelledby="credentials"><div class="section-title"><div><h2 id="credentials">API 密钥</h2><p>添加多把密钥，分别获取各自可用的模型。</p></div><button id="add-key" type="button">＋ 添加密钥</button></div><div id="keys" class="rows"></div><p id="key-origin" hidden>Base URL 已切换到不同的供应商地址，请输入该地址的密钥。</p></section>
-          <section aria-labelledby="catalog"><div class="section-title"><div><h2 id="catalog">模型</h2><p id="model-count">可选择多个模型。</p></div><button id="fetch" type="button">获取模型</button></div><div id="models" class="rows"></div></section>
+          <section aria-labelledby="catalog"><div class="section-title"><div><h2 id="catalog">模型</h2><p id="model-count">选择要提供给 Agent 的模型。</p></div><button id="fetch" type="button">获取模型</button></div><div id="models" class="rows"></div></section>
           <section id="conflict" aria-labelledby="conflict-title" hidden>
             <h2 id="conflict-title">配置已在其他窗口更改</h2>
-            <p id="conflict-summary">先读取最新配置。当前草稿会保留，不会自动写入。</p>
+            <p class="conflict-summary" aria-live="polite"></p>
             <div class="conflict-actions">
               <button id="load-latest" type="button">读取最新配置</button>
-              <button id="use-latest" type="button" hidden>放弃草稿并采用最新配置</button>
-              <button id="keep-draft" type="button" hidden>保留草稿并基于最新版编辑</button>
+              <button id="use-latest" type="button" data-conflict-choice hidden>放弃草稿并采用最新配置</button>
+              <button id="keep-draft" type="button" data-conflict-choice hidden>保留草稿并基于最新版编辑</button>
             </div>
           </section>
-          <footer><p id="status" role="status" aria-live="polite"></p><button id="save" type="submit" class="primary">保存配置</button></footer>
+          <section id="supplier-removal" aria-labelledby="supplier-removal-title" hidden>
+            <h2 id="supplier-removal-title">确认移除供应商</h2>
+            <p id="supplier-removal-summary" class="conflict-summary"></p>
+            <div class="conflict-actions">
+              <button id="cancel-supplier-removal" type="button">取消</button>
+              <button id="confirm-supplier-removal" type="button" class="danger">确认移除</button>
+            </div>
+          </section>
+          <footer><p id="status" role="status" aria-live="polite"></p><div class="agent-actions"><button id="remove-supplier" type="button" class="danger" aria-controls="supplier-removal" hidden>移除供应商</button><button id="save" type="submit" class="primary">保存配置</button></div></footer>
         </fieldset>
+    </form>
+  </dialog>
+  <dialog id="agent-dialog" aria-labelledby="agent-editor-title">
+    <header class="dialog-top"><h2 id="agent-editor-title">编辑 Agent</h2><button type="button" id="close-agent-editor" aria-label="关闭编辑">×</button></header>
+    <form id="agent-editor">
+      <fieldset id="agent-fields">
+        <section aria-labelledby="agent-models-title">
+          <h2 id="agent-models-title">选择要注入的模型</h2>
+          <p id="agent-model-count"></p>
+          <div id="agent-models" class="rows model-groups"></div>
+        </section>
+        <section id="agent-conflict" aria-labelledby="agent-conflict-title" hidden>
+          <h2 id="agent-conflict-title">配置已在其他窗口更改</h2>
+          <p class="conflict-summary" aria-live="polite"></p>
+          <div class="conflict-actions">
+            <button id="reload-agent" type="button">读取最新配置</button>
+            <button id="use-latest-agent" type="button" data-conflict-choice hidden>放弃草稿并采用最新配置</button>
+            <button id="keep-agent-draft" type="button" data-conflict-choice hidden>保留草稿并基于最新版编辑</button>
+          </div>
+        </section>
+        <footer><p id="agent-editor-status" role="status" aria-live="polite"></p><button id="save-agent" type="submit" class="primary">保存配置</button></footer>
+      </fieldset>
     </form>
   </dialog>
 </body>

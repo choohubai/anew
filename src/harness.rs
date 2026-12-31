@@ -27,7 +27,7 @@ pub fn launch(mut args: impl Iterator<Item = String>) -> EditResult<()> {
         _ => return Err(USAGE.into()),
     };
     let store = Store::local()?;
-    store.harness_profile(agent)?;
+    store.check_agent_enabled(agent)?;
     match agent {
         Agent::Claude => {
             launch_claude(&store)?;

@@ -59,15 +59,18 @@ func smokeTest() throws {
     let window = try waitFor("Native settings window did not appear.") {
         (attribute(ax, kAXWindowsAttribute) as [AXUIElement]?)?.first { attribute($0, kAXTitleAttribute) == "anew 设置" }
     }
+    _ = try waitFor("WebKit did not show the running gateway address.") {
+        findElement(window, role: kAXStaticTextRole, title: "网关 127.0.0.1:47123", matching: kAXValueAttribute as String)
+    }
     let edit = try waitFor("WebKit did not render both Agent rows.") {
-        guard findElement(window, role: kAXHeadingRole, title: "ChatGPT") != nil else { return nil as AXUIElement? }
+        guard findElement(window, role: kAXHeadingRole, title: "ChatGPT（Codex）") != nil else { return nil as AXUIElement? }
         return findElement(window, role: kAXButtonRole, title: "编辑 Claude Desktop")
     }
     guard AXUIElementPerformAction(edit, kAXPressAction as CFString) == .success else {
         throw SmokeError(message: "Could not open the Claude Desktop editor.")
     }
-    _ = try waitFor("The Agent editor did not render the isolated configuration.") {
-        guard findElement(window, role: kAXTextFieldRole, title: "anew smoke fixture", matching: kAXValueAttribute) != nil else {
+    _ = try waitFor("The Agent editor did not render the isolated model selection.") {
+        guard findElement(window, role: kAXHeadingRole, title: "anew smoke fixture") != nil else {
             return nil as AXUIElement?
         }
         return findElement(window, role: kAXButtonRole, title: "保存配置")
@@ -85,7 +88,7 @@ func smokeTest() throws {
     }
     // Launch Services exposes process termination, not the process exit status.
     _ = try waitFor("Closing the window did not stop the app process.") { app.isTerminated ? true : nil }
-    print("Verified both Agent rows, the editor, the native Paste shortcut, and process termination on window close (exit status not checked).")
+    print("Verified the running gateway indicator, both Agent rows, the editor, the native Paste shortcut, and process termination on window close (exit status not checked).")
 }
 
 try smokeTest()

@@ -13,13 +13,11 @@ use toml_edit::{DocumentMut, Item, Table, value};
 use uuid::Uuid;
 
 use crate::{
-    agent_config::{
-        Agent, ConfigResult, EditResult, SavedProfile, Store, check_writable, provider_url,
-    },
+    agent_config::{Agent, ConfigResult, EditResult, HarnessProfile, Store, check_writable},
     client_files::{lock, read, regular, remove, replace},
 };
 
-pub const CREDENTIAL_COMMAND: &str = "--codex-credential";
+pub const CREDENTIAL_COMMAND: &str = "--codex-gateway-credential";
 const ORIGINAL: &str = "openai";
 const CATALOG: &str = "anew-models.json";
 const CONFIG_RECORD: &str = "anew-config-change.json";
@@ -36,6 +34,7 @@ pub enum Target {
     StoreApp,
 }
 
+/// Applies native Codex settings that target only the configured local gateway.
 pub fn launch<T>(
     store: &Store,
     home: &Path,
@@ -50,11 +49,11 @@ pub fn launch<T>(
         );
     }
     let _instance = store.lock()?;
-    let saved = store.harness_profile(Agent::Gpt)?;
+    let saved = crate::gateway::launch_profile(store, Agent::Gpt)?;
     let executable = std::env::current_exe().map_err(|_| "无法定位 Codex 凭据助手")?;
     let directory = store.canonical_directory()?;
     let (provider, edit, catalog) = project(&saved, &executable, &directory, home, target)?;
-    store.harness_credential(Agent::Gpt, saved.key_ids[0])?;
+    store.ensure_gateway_token(Agent::Gpt)?;
     if target != Target::Isolated && overlaps(home, &directory) {
         return Err("Codex 配置目录不能与 Agent 配置目录重叠".into());
     }
@@ -135,11 +134,11 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn provider_id(base: &str, key: Uuid) -> String {
+/// Keeps Codex session identity stable across upstream and listen-address edits.
+fn provider_id(directory: &Path) -> String {
     use std::fmt::Write as _;
     let mut identity = ring::digest::Context::new(&SHA256);
-    identity.update(base.as_bytes());
-    identity.update(key.as_bytes());
+    identity.update(directory.as_os_str().as_encoded_bytes());
     let mut id = String::from("anew-");
     for byte in identity.finish().as_ref() {
         write!(id, "{byte:02x}").expect("writing to a String cannot fail");
@@ -158,47 +157,31 @@ fn with_target<T>(
     action()
 }
 
-pub fn credential(directory: PathBuf, key: &str) -> ConfigResult<()> {
-    let key = Uuid::parse_str(key).map_err(|_| "凭据引用无效")?;
-    let token = Store::credential_helper(directory)?.harness_credential(Agent::Gpt, key)?;
+/// Emits the local Codex gateway token in the native helper format.
+pub fn credential(directory: PathBuf) -> ConfigResult<()> {
+    let token = Store::credential_helper(directory)?.gateway_token(Agent::Gpt)?;
     // Codex command authentication expects only a bearer token, unlike Claude Desktop.
     writeln!(io::stdout().lock(), "{}", token.trim()).map_err(|_| "无法返回 Codex 凭据")
 }
 
+/// Builds the catalog and native connection settings without exposing upstream credentials.
 fn project(
-    saved: &SavedProfile,
+    saved: &HarnessProfile,
     exe: &Path,
     directory: &Path,
     home: &Path,
     target: Target,
 ) -> ConfigResult<(String, DocumentMut, Vec<u8>)> {
-    let [key] = saved.key_ids.as_slice() else {
-        return Err("Codex 配置需要恰好一把密钥，不会自动选择或轮换密钥");
-    };
     let path = |p: &Path| -> ConfigResult<String> {
         p.to_str()
             .filter(|_| p.is_absolute())
             .map(str::to_owned)
             .ok_or("无法表示凭据助手的绝对路径")
     };
-    let profile = &saved.profile;
-    let base = provider_url(&profile.base_url)?;
-    let id = provider_id(base.as_str(), *key);
+    let id = provider_id(directory);
     let mut models: Vec<Value> = Vec::new();
-    for (priority, choice) in profile.selected.iter().enumerate() {
-        let model = profile
-            .models
-            .iter()
-            .find(|model| model.id == choice.id)
-            .ok_or("已选模型不在保存的模型列表中")?;
-        if choice
-            .id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err("Codex 模型 ID 不能含空白或控制字符");
-        }
-        let context = choice
+    for (priority, model) in saved.models.iter().enumerate() {
+        let context = model
             .context_override
             .or(model.upstream_context)
             .unwrap_or(274_000);
@@ -208,7 +191,7 @@ fn project(
         // Native ModelsResponse schema. Tool and modality capabilities beyond
         // the base Responses contract are not inferred from a /models entry.
         models.push(json!({
-            "slug": choice.id, "display_name": model.name, "description": model.name,
+            "slug": model.alias, "display_name": model.name, "description": model.name,
             "base_instructions": "You are a coding assistant. Help the user with their software engineering task.",
             "default_reasoning_level": null, "supported_reasoning_levels": [],
             "shell_type": "unified_exec", "visibility": "list", "supported_in_api": true,
@@ -222,11 +205,11 @@ fn project(
             "truncation_policy": {"mode": "tokens", "limit": 10000}
         }));
     }
-    let first = profile.selected.first().ok_or("请先保存至少一个已选模型")?;
+    let first = saved.models.first().ok_or("请先保存至少一个已选模型")?;
     let mut edit = DocumentMut::new();
-    edit["model"] = value(&first.id);
+    edit["model"] = value(&first.alias);
     edit["model_provider"] = value(&id);
-    // Like Magpie, use a home-relative catalog in the Windows Store install.
+    // The Windows Store launch uses a catalog path relative to CODEX_HOME.
     edit["model_catalog_json"] = if target == Target::Isolated {
         value(path(&home.join(CATALOG))?)
     } else {
@@ -234,15 +217,14 @@ fn project(
     };
     let mut provider = Table::new();
     // Prefix the display name to avoid selecting a built-in auth mode by name.
-    provider["name"] = value(format!("anew · {}", profile.name));
-    provider["base_url"] = value(base.as_str());
+    provider["name"] = value("anew 本地网关");
+    provider["base_url"] = value(format!("http://{}/v1", saved.address));
     provider["wire_api"] = value("responses");
     let mut auth = Table::new();
     auth["command"] = value(path(exe)?);
     let mut args = toml_edit::Array::new();
     args.push(CREDENTIAL_COMMAND);
     args.push(path(directory)?);
-    args.push(key.to_string());
     auth["args"] = value(args);
     auth["timeout_ms"] = value(5000);
     auth["refresh_interval_ms"] = value(0);
@@ -370,7 +352,7 @@ fn apply(
             return Err("Codex 配置已改变或操作未完成，请检查后执行还原");
         }
         if change.provider != id {
-            return Err("Codex 供应商地址或密钥已变化；请撤销已有历史导入并还原配置后再启动");
+            return Err("Codex 仍使用旧的供应商身份；请撤销已有历史导入并还原配置后再接入本地网关");
         }
         merge(&mut doc, &edit, id, change.had_providers)?;
         let text = doc.to_string();
@@ -664,11 +646,18 @@ fn record(home: &Path, name: &str, entry: &impl Serialize) -> ConfigResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_config::{Model, Profile, Selection};
+    use crate::agent_config::{Model, Profile, SavedProfile, Selection};
 
     const SECRET: &str = "codex-fixture-secret";
 
-    fn fixture(root: &Path) -> (Store, PathBuf, SavedProfile) {
+    fn fixture(
+        root: &Path,
+    ) -> (
+        Store,
+        PathBuf,
+        SavedProfile,
+        (crate::gateway::Gateway, tokio::runtime::Runtime),
+    ) {
         let home = root.join("isolated-codex");
         fs::create_dir(&home).unwrap();
         let store = Store::for_test(root.join("agent-store"));
@@ -693,10 +682,12 @@ mod tests {
                 Selection {
                     id: "vendor/two".into(),
                     context_override: None,
+                    compact_percent: None,
                 },
                 Selection {
                     id: "vendor/one".into(),
                     context_override: Some(512_000),
+                    compact_percent: None,
                 },
             ],
         };
@@ -713,7 +704,17 @@ mod tests {
             .set_enabled(Agent::Gpt, true, Some(saved.revision))
             .unwrap()
             .saved;
-        (store, home, saved)
+        let gateway = crate::gateway::test_listener(&store);
+        (store, home, saved, gateway)
+    }
+
+    fn first_alias(store: &Store) -> String {
+        store
+            .harness_profile(Agent::Gpt)
+            .unwrap()
+            .models
+            .remove(0)
+            .alias
     }
 
     fn launch_in(store: &Store, home: &Path, threads: Vec<Uuid>) -> EditResult<()> {
@@ -740,11 +741,96 @@ mod tests {
         (db, ids)
     }
 
+    /// Rejects a browser-saved address until this store's gateway is actually listening there.
+    #[test]
+    fn rejects_unapplied_or_other_stores_gateway_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, home, _, _old_gateway) = fixture(root.path());
+        let other = Store::for_test(root.path().join("other-store"));
+        let other_gateway = crate::gateway::test_listener(&other);
+        let other_address = other.gateway().unwrap().settings;
+        store
+            .save_gateway(other_address, store.gateway().unwrap().revision)
+            .unwrap();
+        for expected_listener in [true, false] {
+            if !expected_listener {
+                // The browser can also save an address with no listener at all.
+                let vacant = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let settings = serde_json::from_value(json!({
+                    "host":"127.0.0.1", "port":vacant.local_addr().unwrap().port()
+                }))
+                .unwrap();
+                store
+                    .save_gateway(settings, store.gateway().unwrap().revision)
+                    .unwrap();
+            }
+            let error = launch(
+                &store,
+                &home,
+                Target::Isolated,
+                vec![],
+                || Ok(()),
+                || -> ConfigResult<()> { panic!("client started without its gateway") },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("未在"), "{error}");
+            assert!(fs::read_dir(&home).unwrap().next().is_none());
+            assert!(store.gateway_token(Agent::Gpt).is_err());
+        }
+        drop(other_gateway);
+        let _new_gateway = crate::gateway::test_listener(&store);
+        launch_in(&store, &home, vec![]).unwrap();
+        let address = store.gateway().unwrap().settings.address();
+        let provider = provider_id(&store.canonical_directory().unwrap());
+        assert_eq!(
+            config(&home).unwrap().1["model_providers"][&provider]["base_url"].as_str(),
+            Some(format!("http://{address}/v1").as_str())
+        );
+    }
+
+    /// The catalog can use multiple keys, but none may be picked implicitly for inference.
+    #[test]
+    fn rejects_multi_key_inference_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, home, saved, _gateway) = fixture(root.path());
+        let ambiguous = store
+            .save(
+                saved.profile,
+                serde_json::from_value(
+                    json!({"add":[{"id":Uuid::new_v4(),"secret":"second-fixture-key"}]}),
+                )
+                .unwrap(),
+                Some(saved.revision),
+            )
+            .unwrap()
+            .saved;
+        let error = launch(
+            &store,
+            &home,
+            Target::Isolated,
+            vec![],
+            || Ok(()),
+            || -> ConfigResult<()> { panic!("client started with ambiguous keys") },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("恰好配置一把"), "{error}");
+        assert!(fs::read_dir(&home).unwrap().next().is_none());
+        assert!(store.gateway_token(Agent::Gpt).is_err());
+        store
+            .save(
+                ambiguous.profile,
+                serde_json::from_value(json!({"remove":[ambiguous.key_ids[1]]})).unwrap(),
+                Some(ambiguous.revision),
+            )
+            .unwrap();
+        launch_in(&store, &home, vec![]).unwrap();
+    }
+
     #[test]
     fn prepares_codex_before_start_and_reuses_provider_when_models_change() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
-        let id = provider_id(&saved.profile.base_url, saved.key_ids[0]);
+        let (store, home, saved, _gateway) = fixture(root.path());
+        let id = provider_id(&store.canonical_directory().unwrap());
         let (db, [first, second, legacy]) = test_db(&home);
         assert!(
             launch(
@@ -784,7 +870,7 @@ mod tests {
             || Ok(()),
             || {
                 let (_, doc) = config(&home).unwrap();
-                assert_eq!(doc["model"].as_str(), Some("vendor/two"));
+                assert_eq!(doc["model"].as_str(), Some(first_alias(&store).as_str()));
                 assert_eq!(
                     doc["model_catalog_json"].as_str(),
                     home.join(CATALOG).to_str()
@@ -819,7 +905,7 @@ mod tests {
             || Ok(()),
             || {
                 let (_, doc) = config(&home).unwrap();
-                assert_eq!(doc["model"].as_str(), Some("vendor/one"));
+                assert_eq!(doc["model"].as_str(), Some(first_alias(&store).as_str()));
                 assert_eq!(doc["model_provider"].as_str(), Some(id.as_str()));
                 assert_eq!(
                     history_provider(&db, first).unwrap().as_deref(),
@@ -840,16 +926,10 @@ mod tests {
                 Some(new.revision),
             )
             .unwrap();
-        assert!(
-            launch(
-                &store,
-                &home,
-                Target::Isolated,
-                vec![],
-                || Ok(()),
-                || -> ConfigResult<()> { panic!("changed provider started client") }
-            )
-            .is_err()
+        launch_in(&store, &home, vec![]).unwrap();
+        assert_eq!(
+            config(&home).unwrap().1["model_provider"].as_str(),
+            Some(id.as_str())
         );
         assert_eq!(undo_history(&store, &home, || Ok(())).unwrap(), 1);
         restore_settings(&store, &home, || Ok(())).unwrap();
@@ -860,7 +940,7 @@ mod tests {
     #[test]
     fn store_launch_checks_readiness_before_creating_the_config_directory() {
         let root = tempfile::tempdir().unwrap();
-        let (store, _, _) = fixture(root.path());
+        let (store, _, _, _gateway) = fixture(root.path());
         let home = root.path().join(".codex");
         for error in ["package not installed", "client is busy"] {
             let result = launch(
@@ -906,7 +986,7 @@ mod tests {
     #[test]
     fn store_config_is_ready_before_activation_and_restores_only_owned_settings() {
         let root = tempfile::tempdir().unwrap();
-        let (store, _, _) = fixture(root.path());
+        let (store, _, _, _gateway) = fixture(root.path());
         let home = root.path().join(".codex");
         fs::create_dir(&home).unwrap();
         let before = b"model = 'original'\nsqlite_home = 'C:/fixture/history'\n";
@@ -921,15 +1001,18 @@ mod tests {
             || Ok(()),
             || -> ConfigResult<()> {
                 let (bytes, doc) = config(&home).unwrap();
-                assert_eq!(doc["model"].as_str(), Some("vendor/two"));
+                assert_eq!(doc["model"].as_str(), Some(first_alias(&store).as_str()));
                 assert_eq!(doc["model_catalog_json"].as_str(), Some(CATALOG));
                 assert_eq!(doc["sqlite_home"].as_str(), Some("C:/fixture/history"));
                 assert!(!String::from_utf8(bytes.unwrap()).unwrap().contains(SECRET));
                 let catalog: Value =
                     serde_json::from_slice(&fs::read(home.join(CATALOG)).unwrap()).unwrap();
                 assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
-                assert_eq!(catalog["models"][0]["slug"], "vendor/two");
-                assert_eq!(catalog["models"][1]["slug"], "vendor/one");
+                assert_eq!(catalog["models"][0]["slug"], first_alias(&store));
+                assert_eq!(
+                    catalog["models"][1]["slug"],
+                    store.harness_profile(Agent::Gpt).unwrap().models[1].alias
+                );
                 assert!(home.join(CONFIG_RECORD).exists());
                 assert!(!home.join(HISTORY_RECORD).exists());
                 Err("simulated activation failure")
@@ -971,11 +1054,11 @@ mod tests {
     #[test]
     fn injects_into_an_inline_provider_map_without_replacing_other_providers() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         let path = home.join(CONFIG);
         let original = "model = 'original'\nmodel_providers = { other = { name = 'Other', base_url = 'https://other.invalid/v1' } }\n";
         fs::write(&path, original).unwrap();
-        let id = provider_id(&saved.profile.base_url, saved.key_ids[0]);
+        let id = provider_id(&store.canonical_directory().unwrap());
         launch_in(&store, &home, vec![]).unwrap();
         launch_in(&store, &home, vec![]).unwrap();
         let (_, doc) = config(&home).unwrap();
@@ -999,43 +1082,34 @@ mod tests {
     }
 
     #[test]
-    fn same_url_new_credential_does_not_adopt_existing_threads() {
+    fn replacing_upstream_credentials_keeps_the_local_provider_identity() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
+        let (store, home, saved, _gateway) = fixture(root.path());
         let (db, [first, _, _]) = test_db(&home);
-        let old_key = saved.key_ids[0];
-        let old_provider = provider_id(&saved.profile.base_url, old_key);
-        launch_in(&store, &home, vec![]).unwrap();
-        retag(&db, first, ORIGINAL, &old_provider).unwrap();
-        let replacement = store.save(
+        let provider = provider_id(&store.canonical_directory().unwrap());
+        launch_in(&store, &home, vec![first]).unwrap();
+        let token = store.gateway_token(Agent::Gpt).unwrap();
+        store.save(
             saved.profile,
-            serde_json::from_value(json!({"remove": [old_key], "add": [{"id": Uuid::new_v4(), "secret": "replacement-fixture-key"}]})).unwrap(),
+            serde_json::from_value(json!({"remove":[saved.key_ids[0]],"add":[{"id":Uuid::new_v4(),"secret":"replacement-fixture-key"}]})).unwrap(),
             Some(saved.revision),
-        ).unwrap().saved;
-        let new_provider = provider_id(&replacement.profile.base_url, replacement.key_ids[0]);
-        assert_ne!(old_provider, new_provider);
-        assert!(
-            launch_in(&store, &home, vec![])
-                .unwrap_err()
-                .to_string()
-                .contains("密钥已变化")
-        );
-        restore_settings(&store, &home, || Ok(())).unwrap();
+        ).unwrap();
         launch_in(&store, &home, vec![]).unwrap();
+        assert_eq!(store.gateway_token(Agent::Gpt).unwrap(), token);
         assert_eq!(
             config(&home).unwrap().1["model_provider"].as_str(),
-            Some(new_provider.as_str())
+            Some(provider.as_str())
         );
         assert_eq!(
             history_provider(&db, first).unwrap().as_deref(),
-            Some(old_provider.as_str())
+            Some(provider.as_str())
         );
     }
 
     #[test]
     fn applies_only_the_saved_models_and_restores_owned_fields() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         let path = home.join(CONFIG);
         fs::write(&path, "# retain this header\nmodel = 'original' # before\n[model_providers.other]\nname = 'other'\n").unwrap();
         let auth = home.join("auth.json");
@@ -1044,12 +1118,13 @@ mod tests {
         launch_in(&store, &home, vec![]).unwrap();
         let written = fs::read_to_string(&path).unwrap();
         let doc = parse(&written).unwrap();
-        let id = provider_id(&saved.profile.base_url, saved.key_ids[0]);
-        assert_eq!(doc["model"].as_str(), Some("vendor/two"));
+        let id = provider_id(&store.canonical_directory().unwrap());
+        assert_eq!(doc["model"].as_str(), Some(first_alias(&store).as_str()));
         assert_eq!(doc["model_provider"].as_str(), Some(id.as_str()));
+        let address = store.gateway().unwrap().settings.address();
         assert_eq!(
             doc["model_providers"][&id]["base_url"].as_str(),
-            Some("https://fixture.invalid/team/v1")
+            Some(format!("http://{address}/v1").as_str())
         );
         assert_eq!(
             doc["model_providers"][&id]["wire_api"].as_str(),
@@ -1073,7 +1148,7 @@ mod tests {
         let catalog: Value =
             serde_json::from_slice(&fs::read(home.join(CATALOG)).unwrap()).unwrap();
         assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
-        assert_eq!(catalog["models"][0]["slug"], "vendor/two");
+        assert_eq!(catalog["models"][0]["slug"], first_alias(&store));
         assert_eq!(catalog["models"][0]["context_window"], 202000);
         assert_eq!(catalog["models"][1]["context_window"], 512000);
         // These fields are required booleans in the native ModelInfo schema.
@@ -1088,7 +1163,7 @@ mod tests {
             assert!(!native.node_repl_disabled);
         }
         // An unrelated edit survives rollback, but a managed edit is not overwritten.
-        let drift = written.replacen("vendor/two", "foreign-model", 1);
+        let drift = written.replacen(&first_alias(&store), "foreign-model", 1);
         fs::write(&path, &drift).unwrap();
         assert!(restore_settings(&store, &home, || Ok(())).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), drift);
@@ -1110,7 +1185,7 @@ mod tests {
     #[test]
     fn recovers_an_interrupted_apply_without_overwriting_unowned_changes() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, _) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         launch_in(&store, &home, vec![]).unwrap();
         // Catalog published, config not yet published.
         fs::remove_file(home.join(CONFIG)).unwrap();
@@ -1131,9 +1206,9 @@ mod tests {
     #[test]
     fn migrates_only_selected_closed_paginated_threads_and_undoes_exactly_that_batch() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         let (db, [first, second, legacy]) = test_db(&home);
-        let provider = provider_id(&saved.profile.base_url, saved.key_ids[0]);
+        let provider = provider_id(&store.canonical_directory().unwrap());
         let migration = |threads| launch_in(&store, &home, threads);
         let initial = history_provider(&db, first).unwrap();
         let lock_path = home
@@ -1183,7 +1258,7 @@ mod tests {
     #[test]
     fn rejects_database_and_context_overrides_before_writing_settings() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, _) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         let path = home.join(CONFIG);
         let sqlite_override = "sqlite_home = '../different-codex'\n";
         fs::write(&path, sqlite_override).unwrap();
@@ -1209,9 +1284,9 @@ mod tests {
     }
 
     #[test]
-    fn reapplying_same_supplier_after_restore_recovers_its_session_identity() {
+    fn reapplying_same_gateway_after_restore_recovers_its_session_identity() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, saved) = fixture(root.path());
+        let (store, home, saved, _gateway) = fixture(root.path());
         let (db, [thread, _, _]) = test_db(&home);
         launch_in(&store, &home, vec![]).unwrap();
         let provider = config(&home).unwrap().1["model_provider"]
@@ -1231,22 +1306,19 @@ mod tests {
             .unwrap();
         launch_in(&store, &home, vec![]).unwrap();
         let (_, doc) = config(&home).unwrap();
-        assert_eq!(doc["model"].as_str(), Some("vendor/one"));
+        assert_eq!(doc["model"].as_str(), Some(first_alias(&store).as_str()));
         assert_eq!(doc["model_provider"].as_str(), Some(provider.as_str()));
         assert_eq!(
             history_provider(&db, thread).unwrap().as_deref(),
             Some(provider.as_str())
         );
-        assert_ne!(
-            provider_id("https://fixture.invalid/other/v1", saved.key_ids[0]),
-            provider
-        );
+        assert_ne!(provider_id(&root.path().join("another-config")), provider);
     }
 
     #[test]
     fn history_undo_leaves_a_deleted_thread_deleted_and_restores_the_rest() {
         let root = tempfile::tempdir().unwrap();
-        let (store, home, _) = fixture(root.path());
+        let (store, home, _, _gateway) = fixture(root.path());
         let (db, [first, second, _]) = test_db(&home);
         launch_in(&store, &home, vec![first, second]).unwrap();
         db.execute("DELETE FROM threads WHERE id = ?1", [second.to_string()])
@@ -1265,7 +1337,7 @@ mod tests {
     fn history_undo_does_not_overwrite_external_provider_changes() {
         let root = tempfile::tempdir().unwrap();
         let (db, [first, second, _]) = test_db(root.path());
-        let provider = provider_id("https://fixture.invalid/v1", Uuid::new_v4());
+        let provider = provider_id(root.path());
         import(root.path(), &[first, second], &provider, || Ok(())).unwrap();
         db.execute(
             "UPDATE threads SET model_provider = 'external' WHERE id = ?1",

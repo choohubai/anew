@@ -3,7 +3,8 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufReader},
-    path::PathBuf,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -43,16 +44,23 @@ impl std::fmt::Display for EditError {
 
 impl From<&'static str> for EditError {
     fn from(error: &'static str) -> Self {
+        Self::from(error.to_owned())
+    }
+}
+
+impl From<String> for EditError {
+    fn from(error: String) -> Self {
         Self {
-            error: error.into(),
+            error,
             key: None,
             conflict: false,
         }
     }
 }
 
-fn check_revision(previous: Option<&SavedProfile>, revision: Option<Uuid>) -> EditResult<()> {
-    if previous.map(|old| old.revision) == revision {
+/// Rejects a write based on an older snapshot of the same settings.
+fn check_revision(previous: Option<Uuid>, revision: Option<Uuid>) -> EditResult<()> {
+    if previous == revision {
         return Ok(());
     }
     Err(EditError {
@@ -79,9 +87,12 @@ pub struct Model {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct Selection {
     pub id: String,
     pub context_override: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_percent: Option<u8>,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,9 +152,146 @@ pub struct SavedProfile {
     pub revision: Uuid,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Supplier {
+    pub name: String,
+    pub base_url: String,
+    pub models: Vec<Model>,
+    pub selected: Vec<Selection>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSupplier {
+    pub id: Uuid,
+    pub supplier: Supplier,
+    pub key_ids: Vec<Uuid>,
+    pub revision: Uuid,
+}
+
+#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelRef {
+    pub supplier_id: Uuid,
+    pub id: String,
+}
+
+impl ModelRef {
+    /// Stable across edits and unambiguous even when upstream IDs coincide.
+    fn gateway_alias(&self, agent: Agent) -> String {
+        use std::fmt::Write as _;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(self.supplier_id.as_bytes());
+        digest.update(self.id.as_bytes());
+        let mut alias = String::from(match agent {
+            Agent::Claude => "anthropic/anew-",
+            Agent::Gpt => "anew-",
+        });
+        for byte in digest.finish().as_ref() {
+            write!(alias, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        alias
+    }
+}
+
+pub(crate) struct HarnessProfile {
+    pub address: std::net::SocketAddrV4,
+    pub models: Vec<HarnessModel>,
+}
+
+pub(crate) struct HarnessModel {
+    pub alias: String,
+    pub name: String,
+    pub upstream_context: Option<u64>,
+    pub context_override: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GatewayRoute {
+    pub base_url: String,
+    pub model: String,
+    pub secret: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSelection {
+    pub agent: Agent,
+    pub selected: Vec<ModelRef>,
+    pub enabled: bool,
+    pub revision: Uuid,
+}
+
+#[derive(Serialize)]
+pub struct PanelConfig {
+    pub suppliers: Vec<SavedSupplier>,
+    pub agents: Vec<AgentSelection>,
+}
+
+const MIN_GATEWAY_PORT: u16 = 1024;
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySettings {
+    host: Ipv4Addr,
+    port: u16,
+}
+
+impl Default for GatewaySettings {
+    /// Uses the same initial listener as the legacy application.
+    fn default() -> Self {
+        Self {
+            host: Ipv4Addr::LOCALHOST,
+            port: 47123,
+        }
+    }
+}
+
+impl GatewaySettings {
+    /// Returns the configured listener address without opening a socket.
+    pub(crate) fn address(self) -> std::net::SocketAddrV4 {
+        std::net::SocketAddrV4::new(self.host, self.port)
+    }
+
+    /// Checks the listener settings before saving them or binding a socket.
+    pub(crate) fn validate(self) -> ConfigResult<Self> {
+        self.validate_port()?;
+        if !self.host.is_loopback() {
+            return Err("网关目前只允许监听本机 IPv4 回环地址（127.0.0.0/8）");
+        }
+        Ok(self)
+    }
+
+    fn validate_port(self) -> ConfigResult<()> {
+        if self.port < MIN_GATEWAY_PORT {
+            return Err("网关端口必须是 1024 到 65535 之间的整数");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedGateway {
+    pub settings: GatewaySettings,
+    pub revision: Option<Uuid>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct GatewaySaveResult {
+    pub saved: SavedGateway,
+    pub warning: Option<String>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct ConfigFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     agents: Vec<SavedProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    suppliers: Vec<SavedSupplier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assignments: Vec<AgentSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_scope: Option<String>,
     #[serde(skip)]
@@ -194,12 +342,76 @@ impl ConfigFile {
             references: self
                 .agents
                 .iter()
-                .flat_map(|item| item.key_ids.iter().copied())
+                .map(|item| &item.key_ids)
+                .chain(self.suppliers.iter().map(|item| &item.key_ids))
+                .flatten()
+                .copied()
                 .collect(),
         }
     }
 
-    /// Finds the only configuration for an Agent, independent of display name.
+    fn migrate_profiles(&mut self) {
+        for saved in self.agents.drain(..) {
+            let Profile {
+                agent,
+                name,
+                base_url,
+                models,
+                selected,
+            } = saved.profile;
+            // Reserved, deterministic IDs keep read-only migration stable before the first save.
+            let id = Uuid::from_u128(match agent {
+                Agent::Claude => 1,
+                Agent::Gpt => 2,
+            });
+            self.assignments.push(AgentSelection {
+                agent,
+                enabled: saved.enabled,
+                revision: saved.revision,
+                selected: selected
+                    .iter()
+                    .map(|model| ModelRef {
+                        supplier_id: id,
+                        id: model.id.clone(),
+                    })
+                    .collect(),
+            });
+            self.suppliers.push(SavedSupplier {
+                id,
+                supplier: Supplier {
+                    name,
+                    base_url,
+                    models,
+                    selected,
+                },
+                key_ids: saved.key_ids,
+                revision: saved.revision,
+            });
+        }
+    }
+
+    fn supplier(&self, id: Uuid) -> Option<&SavedSupplier> {
+        self.suppliers.iter().find(|saved| saved.id == id)
+    }
+
+    fn assignment(&self, agent: Agent) -> Option<&AgentSelection> {
+        self.assignments.iter().find(|saved| saved.agent == agent)
+    }
+
+    /// Serves only the configured and enabled Agent for this protocol.
+    fn enabled_assignment(&self, agent: Agent) -> ConfigResult<&AgentSelection> {
+        self.assignment(agent)
+            .filter(|item| item.enabled)
+            .ok_or("请先启用 Agent 配置")
+    }
+
+    fn resolve(&self, model: &ModelRef) -> Option<&SavedSupplier> {
+        self.supplier(model.supplier_id)
+            .filter(|saved| saved.supplier.selected.iter().any(|row| row.id == model.id))
+    }
+
+    /// Finds the legacy configuration used by storage fixtures.
+    #[cfg(test)]
     fn index(&self, agent: Agent) -> Option<usize> {
         self.agents
             .iter()
@@ -209,15 +421,14 @@ impl ConfigFile {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SaveResult {
-    pub saved: SavedProfile,
+pub struct SaveResult<T = SavedProfile> {
+    pub saved: T,
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_pending: bool,
 }
 
 struct PreparedFetch {
-    agent: Agent,
     upstream: String,
     key_scope: Option<String>,
     retained: Vec<Uuid>,
@@ -234,8 +445,7 @@ impl PreparedFetch {
         let keys = retained
             .into_iter()
             .chain(self.added.into_iter().map(|key| (key.id, Ok(key.secret))));
-        fetch_models(self.agent, &provider_url(&self.upstream)?, keys, deadline)
-            .map_err(EditError::from)
+        fetch_models(&provider_url(&self.upstream)?, keys, deadline).map_err(EditError::from)
     }
 }
 
@@ -284,28 +494,167 @@ impl Store {
         Ok(self.load()?.agents)
     }
 
-    pub fn verify_revision(&self, agent: Agent, revision: Option<Uuid>) -> EditResult<()> {
-        let file = self.load()?;
-        check_revision(file.index(agent).map(|index| &file.agents[index]), revision)?;
-        Ok(())
+    /// Reads only the gateway settings; a missing file uses the legacy defaults.
+    pub fn gateway(&self) -> ConfigResult<SavedGateway> {
+        self.load_gateway(&self.directory.join("gateway.json"))
     }
 
-    /// Read the enabled profile at startup.
-    pub(crate) fn harness_profile(&self, agent: Agent) -> ConfigResult<SavedProfile> {
-        Ok(enabled_harness(&self.load()?, agent)?.clone())
-    }
-
-    /// A client helper can read only a currently enabled key of its own Agent.
-    pub(crate) fn harness_credential(&self, agent: Agent, id: Uuid) -> ConfigResult<String> {
-        let file = self.load()?;
-        if !enabled_harness(&file, agent)?.key_ids.contains(&id) {
-            return Err(match agent {
-                Agent::Claude => "此密钥不在当前 Claude Desktop 配置中，请通过 anew 重新启动客户端",
-                Agent::Gpt => "此密钥不在当前 Codex 配置中，请通过 anew 重新启动客户端",
+    /// Saves a gateway snapshot under the shared config lock without changing Agent records.
+    pub fn save_gateway(
+        &self,
+        settings: GatewaySettings,
+        revision: Option<Uuid>,
+    ) -> EditResult<GatewaySaveResult> {
+        let settings = settings.validate()?;
+        let lock = self.open_config_lock()?;
+        lock.try_lock().map_err(|_| "配置正在使用，请稍后再试")?;
+        let path = self.directory.join("gateway.json");
+        let current = self.load_gateway(&path)?;
+        check_revision(current.revision, revision)?;
+        if settings == current.settings {
+            return Ok(GatewaySaveResult {
+                saved: current,
+                warning: None,
             });
         }
+        let saved = SavedGateway {
+            settings,
+            revision: Some(Uuid::new_v4()),
+        };
+        let warning = self
+            .write_config(&saved, &path)
+            .map_err(config_write_error)?
+            .map(str::to_owned);
+        Ok(GatewaySaveResult { saved, warning })
+    }
+
+    /// Validates the persisted listener, refusing to treat a corrupt file as missing.
+    fn load_gateway(&self, path: &Path) -> ConfigResult<SavedGateway> {
+        check_config_path(path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SavedGateway {
+                    settings: GatewaySettings::default(),
+                    revision: None,
+                });
+            }
+            Err(_) => return Err("无法读取网关配置"),
+        };
+        let saved: SavedGateway =
+            serde_json::from_reader(BufReader::new(file)).map_err(|_| "网关配置格式不正确")?;
+        // A previously saved non-loopback address must remain editable, not bindable.
+        saved.settings.validate_port()?;
+        Ok(saved)
+    }
+
+    /// Checks that the CLI can proceed before looking up the target client.
+    pub(crate) fn check_agent_enabled(&self, agent: Agent) -> ConfigResult<()> {
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        file.enabled_assignment(agent).map(|_| ())
+    }
+
+    /// Builds the client catalog only when each selected supplier has a usable inference key.
+    pub(crate) fn harness_profile(&self, agent: Agent) -> ConfigResult<HarnessProfile> {
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        let assignment = file.enabled_assignment(agent)?;
+        let mut models = Vec::with_capacity(assignment.selected.len());
+        let mut checked = BTreeSet::new();
+        for reference in &assignment.selected {
+            let saved = file
+                .resolve(reference)
+                .ok_or("所选模型已不可用，请重新编辑 Agent")?;
+            if checked.insert(saved.id) {
+                self.inference_key(&file, saved)?;
+            }
+            let model = saved
+                .supplier
+                .models
+                .iter()
+                .find(|model| model.id == reference.id)
+                .ok_or("所选模型缺少目录信息，请重新保存供应商")?;
+            let selection = saved
+                .supplier
+                .selected
+                .iter()
+                .find(|choice| choice.id == reference.id)
+                .ok_or("所选模型已不可用，请重新编辑 Agent")?;
+            models.push(HarnessModel {
+                alias: reference.gateway_alias(agent),
+                name: format!("{} / {}", saved.supplier.name, model.name),
+                upstream_context: model.upstream_context,
+                context_override: selection.context_override,
+            });
+        }
+        if models.is_empty() {
+            return Err("请先保存至少一个已选模型");
+        }
+        Ok(HarnessProfile {
+            address: self.gateway()?.settings.validate()?.address(),
+            models,
+        })
+    }
+
+    /// Provisions a local, per-Agent credential; the caller holds the config lock.
+    pub(crate) fn ensure_gateway_token(&self, agent: Agent) -> ConfigResult<()> {
+        let entry = self.gateway_entry(agent)?;
+        match entry.get_secret() {
+            Ok(secret) if std::str::from_utf8(&secret).is_ok_and(valid_key) => Ok(()),
+            Ok(_) => Err("本地网关凭据格式不正确"),
+            Err(keyring::Error::NoEntry) => entry
+                .set_secret(Uuid::new_v4().to_string().as_bytes())
+                .map_err(|_| "无法保存本地网关凭据"),
+            Err(_) => Err("无法读取本地网关凭据"),
+        }
+    }
+
+    /// Returns only the local credential for the client, never a supplier secret.
+    pub(crate) fn gateway_token(&self, agent: Agent) -> ConfigResult<String> {
+        read_secret(self.gateway_entry(agent)?)
+    }
+
+    /// Keeps gateway credentials outside the supplier credential journal.
+    fn gateway_entry(&self, agent: Agent) -> ConfigResult<Arc<keyring::Entry>> {
+        let scope = self.gateway_scope()?;
+        let id = Uuid::from_u128(match agent {
+            Agent::Claude => 1,
+            Agent::Gpt => 2,
+        });
+        self.credential(&scope, id)
+    }
+
+    /// Resolves an authenticated request in one snapshot, without trying other models or keys.
+    pub(crate) fn gateway_route(&self, agent: Agent, alias: &str) -> ConfigResult<GatewayRoute> {
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        let reference = file
+            .enabled_assignment(agent)?
+            .selected
+            .iter()
+            .find(|reference| reference.gateway_alias(agent) == alias)
+            .ok_or("请求的模型不在此 Agent 的已选目录中")?;
+        let supplier = file.resolve(reference).ok_or("所选供应商模型已不可用")?;
+        Ok(GatewayRoute {
+            base_url: supplier.supplier.base_url.clone(),
+            model: reference.id.clone(),
+            secret: self.inference_key(&file, supplier)?,
+        })
+    }
+
+    /// Enforces the same single readable upstream key at launch and on every request.
+    fn inference_key(&self, file: &ConfigFile, supplier: &SavedSupplier) -> ConfigResult<String> {
+        let [key] = supplier.key_ids.as_slice() else {
+            return Err("转发要求对应供应商恰好配置一把 API 密钥");
+        };
         let scope = file.key_scope.as_deref().ok_or("密钥不属于当前配置目录")?;
-        read_secret(self.credential(scope, id)?)
+        read_secret(self.credential(scope, *key)?)
+    }
+
+    /// Identifies a gateway by its configuration directory, not merely by its port.
+    pub(crate) fn gateway_scope(&self) -> ConfigResult<String> {
+        self.key_scope().map(|scope| format!("{scope}.gateway"))
     }
 
     pub(crate) fn canonical_directory(&self) -> ConfigResult<PathBuf> {
@@ -321,40 +670,60 @@ impl Store {
         Ok(Self::new(directory, "anew.agents"))
     }
 
-    /// Resolves the exact editor snapshot without opening the system credential vault.
-    fn prepare_fetch(
-        &self,
-        agent: Agent,
-        base_url: &str,
-        changes: KeyChanges,
-        revision: Option<Uuid>,
-    ) -> EditResult<PreparedFetch> {
-        let upstream = provider_url(base_url)?;
-        if upstream.as_str().len() > MAX_URL_BYTES {
-            return Err("Base URL 最多 2048 字节".into());
-        }
-        let file = self.load()?;
-        let previous = file.index(agent).map(|index| &file.agents[index]);
-        check_revision(previous, revision)?;
-        let (retained, added) = key_changes(previous, &upstream, changes)?;
-        Ok(PreparedFetch {
-            agent,
-            upstream: upstream.to_string(),
-            key_scope: file.key_scope,
-            retained,
-            added,
+    pub fn panel_config(&self) -> ConfigResult<PanelConfig> {
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        Ok(PanelConfig {
+            suppliers: file.suppliers,
+            agents: file.assignments,
         })
     }
 
-    pub fn fetch(
+    /// Uses the same bounded catalog fetch for a new supplier and for an edit.
+    pub fn fetch_supplier(
         &self,
-        agent: Agent,
+        id: Uuid,
         base_url: &str,
         changes: KeyChanges,
         revision: Option<Uuid>,
         deadline: Instant,
     ) -> EditResult<FetchResult> {
-        let fetch = self.prepare_fetch(agent, base_url, changes, revision)?;
+        let lookup = |file: &mut ConfigFile| {
+            file.migrate_profiles();
+            file.supplier(id).map(|old| {
+                (
+                    old.revision,
+                    old.supplier.base_url.clone(),
+                    old.key_ids.clone(),
+                )
+            })
+        };
+        self.fetch_catalog(base_url, changes, revision, deadline, lookup)
+    }
+
+    fn fetch_catalog(
+        &self,
+        base_url: &str,
+        changes: KeyChanges,
+        revision: Option<Uuid>,
+        deadline: Instant,
+        lookup: impl Fn(&mut ConfigFile) -> Option<(Uuid, String, Vec<Uuid>)>,
+    ) -> EditResult<FetchResult> {
+        let upstream = provider_url(base_url)?;
+        if upstream.as_str().len() > MAX_URL_BYTES {
+            return Err("Base URL 最多 2048 字节".into());
+        }
+        let mut file = self.load()?;
+        let old = lookup(&mut file);
+        check_revision(old.as_ref().map(|old| old.0), revision)?;
+        let previous = old.as_ref().map(|old| (old.1.as_str(), old.2.as_slice()));
+        let (retained, added) = key_changes(previous, &upstream, changes)?;
+        let fetch = PreparedFetch {
+            upstream: upstream.to_string(),
+            key_scope: file.key_scope,
+            retained,
+            added,
+        };
         let retained = read_keys(&fetch.retained, |id| {
             self.credential(
                 fetch.key_scope.as_deref().ok_or("密钥不属于当前配置目录")?,
@@ -362,8 +731,30 @@ impl Store {
             )
         });
         let result = fetch.run_with_keys(retained, deadline);
-        self.verify_revision(agent, revision)?;
+        check_revision(lookup(&mut self.load()?).map(|old| old.0), revision)?;
         result
+    }
+
+    #[cfg(test)]
+    fn fetch(
+        &self,
+        agent: Agent,
+        base_url: &str,
+        changes: KeyChanges,
+        revision: Option<Uuid>,
+        deadline: Instant,
+    ) -> EditResult<FetchResult> {
+        self.fetch_catalog(base_url, changes, revision, deadline, |file| {
+            file.index(agent)
+                .map(|index| &file.agents[index])
+                .map(|old| {
+                    (
+                        old.revision,
+                        old.profile.base_url.clone(),
+                        old.key_ids.clone(),
+                    )
+                })
+        })
     }
 
     #[cfg(test)]
@@ -383,6 +774,7 @@ impl Store {
     }
 
     /// Saves one Agent and publishes references before deleting removed credentials.
+    #[cfg(test)]
     pub fn save(
         &self,
         mut profile: Profile,
@@ -396,12 +788,16 @@ impl Store {
         profile.keep_selected_models();
         validate_edit(&profile)?;
         let _guard = self.lock()?;
-        let mut file = self.load()?;
+        let file = self.load()?;
         let scope = self.key_scope()?;
         let index = file.index(profile.agent);
         let previous = index.map(|index| &file.agents[index]);
-        check_revision(previous, revision)?;
-        let (mut key_ids, added) = key_changes(previous, &upstream, changes)?;
+        check_revision(previous.map(|old| old.revision), revision)?;
+        let (key_ids, added) = key_changes(
+            previous.map(|old| (old.profile.base_url.as_str(), old.key_ids.as_slice())),
+            &upstream,
+            changes,
+        )?;
         if !added.is_empty() {
             validate_key_values(
                 &read_keys(&key_ids, |id| self.credential(&scope, id)),
@@ -413,13 +809,165 @@ impl Store {
         if enabled && added.is_empty() && previous.is_some_and(|old| old.key_ids != key_ids) {
             self.check_available_keys(&scope, &key_ids)?;
         }
+        let unchanged = previous
+            .filter(|old| old.profile == profile && old.key_ids == key_ids && added.is_empty())
+            .cloned();
+        let old_ids = previous.map(|old| old.key_ids.clone()).unwrap_or_default();
+        self.publish_credentials(
+            file,
+            scope,
+            old_ids,
+            key_ids,
+            added,
+            unchanged,
+            |file, key_ids| {
+                let saved = SavedProfile {
+                    profile,
+                    key_ids,
+                    enabled,
+                    needs_restart: true,
+                    revision: Uuid::new_v4(),
+                };
+                if let Some(index) = index {
+                    file.agents[index] = saved.clone();
+                } else {
+                    file.agents.push(saved.clone());
+                }
+                saved
+            },
+        )
+    }
+
+    pub fn save_supplier(
+        &self,
+        id: Uuid,
+        mut supplier: Supplier,
+        changes: KeyChanges,
+        revision: Option<Uuid>,
+    ) -> EditResult<SaveResult<SavedSupplier>> {
+        let upstream = provider_url(&supplier.base_url)?;
+        supplier.base_url = upstream.to_string();
+        supplier.name = supplier.name.trim().to_owned();
+        validate_supplier(&supplier)?;
+        validate_edit_fields(
+            &supplier.name,
+            &supplier.base_url,
+            &supplier.models,
+            &supplier.selected,
+        )?;
+        let selected: BTreeSet<_> = supplier.selected.iter().map(|model| &model.id).collect();
+        supplier.models.retain(|model| selected.contains(&model.id));
+        let _guard = self.lock()?;
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        let previous = file.supplier(id);
+        check_revision(previous.map(|old| old.revision), revision)?;
+        let scope = self.key_scope()?;
+        let (key_ids, added) = key_changes(
+            previous.map(|old| (old.supplier.base_url.as_str(), old.key_ids.as_slice())),
+            &upstream,
+            changes,
+        )?;
+        if !added.is_empty() {
+            validate_key_values(
+                &read_keys(&key_ids, |id| self.credential(&scope, id)),
+                &added,
+                true,
+            )?;
+        }
+        let old_ids = previous.map(|old| old.key_ids.clone()).unwrap_or_default();
+        if added.is_empty()
+            && old_ids != key_ids
+            && file
+                .assignments
+                .iter()
+                .any(|item| item.enabled && item.selected.iter().any(|row| row.supplier_id == id))
+        {
+            self.check_available_keys(&scope, &key_ids)?;
+        }
+        let unchanged = previous
+            .filter(|old| old.supplier == supplier && old.key_ids == key_ids && added.is_empty())
+            .cloned();
+        self.publish_credentials(
+            file,
+            scope,
+            old_ids,
+            key_ids,
+            added,
+            unchanged,
+            |file, key_ids| {
+                let saved = SavedSupplier {
+                    id,
+                    supplier,
+                    key_ids,
+                    revision: Uuid::new_v4(),
+                };
+                if let Some(old) = file.suppliers.iter_mut().find(|old| old.id == id) {
+                    *old = saved.clone();
+                } else {
+                    file.suppliers.push(saved.clone());
+                }
+                saved
+            },
+        )
+    }
+
+    /// Removes a supplier and its Agent references atomically before retiring its local keys.
+    pub fn remove_supplier(
+        &self,
+        id: Uuid,
+        revision: Uuid,
+    ) -> EditResult<SaveResult<Vec<AgentSelection>>> {
+        let _guard = self.lock()?;
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        let previous = file.supplier(id);
+        check_revision(previous.map(|old| old.revision), Some(revision))?;
+        let old_ids = previous
+            .expect("revision check requires a matching supplier")
+            .key_ids
+            .clone();
+        self.publish_credentials(
+            file,
+            self.key_scope()?,
+            old_ids,
+            Vec::new(),
+            Vec::new(),
+            None,
+            |file, _| {
+                file.suppliers.retain(|supplier| supplier.id != id);
+                let mut affected = Vec::new();
+                for agent in &mut file.assignments {
+                    let count = agent.selected.len();
+                    agent.selected.retain(|model| model.supplier_id != id);
+                    if agent.selected.len() != count {
+                        agent.enabled &= !agent.selected.is_empty();
+                        agent.revision = Uuid::new_v4();
+                        affected.push(agent.clone());
+                    }
+                }
+                affected
+            },
+        )
+    }
+
+    /// Caller holds the config lock. Publish new references before retiring old credentials.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_credentials<T>(
+        &self,
+        mut file: ConfigFile,
+        scope: String,
+        old_ids: Vec<Uuid>,
+        mut key_ids: Vec<Uuid>,
+        added: Vec<KeyInput>,
+        unchanged: Option<T>,
+        replace: impl FnOnce(&mut ConfigFile, Vec<Uuid>) -> T,
+    ) -> EditResult<SaveResult<T>> {
         let mut journal = self.pending_for_scope(&scope)?;
         journal.check_snapshot(&file)?;
-        if let Some(old) = previous
-            .filter(|old| old.profile == profile && old.key_ids == key_ids && added.is_empty())
-        {
+        if let Some(saved) = unchanged {
             return Ok(SaveResult {
-                saved: old.clone(),
+                saved,
                 warning: None,
                 cleanup_pending: !journal.is_empty(),
             });
@@ -427,9 +975,8 @@ impl Store {
         let path = self.config_path();
         check_config_path(&path)?;
         check_writable(&path).map_err(config_write_error)?;
-        let retired: Vec<_> = previous
+        let retired: Vec<_> = old_ids
             .into_iter()
-            .flat_map(|old| old.key_ids.iter().copied())
             .filter(|id| !key_ids.contains(id))
             .collect();
         let created: Vec<_> = added
@@ -451,18 +998,7 @@ impl Store {
             journal.pending.extend(created.iter().map(|(id, _)| *id));
             key_ids.extend(created.iter().map(|(id, _)| *id));
         }
-        let saved = SavedProfile {
-            profile,
-            key_ids,
-            enabled,
-            needs_restart: true,
-            revision: Uuid::new_v4(),
-        };
-        if let Some(index) = index {
-            file.agents[index] = saved.clone();
-        } else {
-            file.agents.push(saved.clone());
-        }
+        let saved = replace(&mut file, key_ids);
         if changes_credentials {
             file.key_scope = Some(scope.clone());
             journal.key_scope = scope.clone();
@@ -482,7 +1018,92 @@ impl Store {
         })
     }
 
+    /// Saves Agent model references or availability without changing credential ownership.
+    pub fn save_assignment(
+        &self,
+        agent: Agent,
+        selected: Option<Vec<ModelRef>>,
+        enabled: Option<bool>,
+        revision: Option<Uuid>,
+    ) -> EditResult<SaveResult<AgentSelection>> {
+        let _guard = self.lock()?;
+        let mut file = self.load()?;
+        file.migrate_profiles();
+        let previous = file.assignment(agent);
+        check_revision(previous.map(|old| old.revision), revision)?;
+        let mut saved = previous.cloned().unwrap_or(AgentSelection {
+            agent,
+            enabled: false,
+            selected: Vec::new(),
+            revision: Uuid::nil(),
+        });
+        if let Some(selected) = selected {
+            if selected.len() > MAX_SELECTED {
+                return Err("每个 Agent 最多选择 64 个模型".into());
+            }
+            if selected.iter().collect::<BTreeSet<_>>().len() != selected.len() {
+                return Err("模型引用不能重复".into());
+            }
+            for reference in &selected {
+                file.resolve(reference)
+                    .ok_or("所选模型已不可用，请调整选择")?;
+            }
+            saved.selected = selected;
+            if saved.selected.is_empty() {
+                saved.enabled = false;
+            }
+        }
+        if let Some(enabled) = enabled {
+            if previous.is_none() {
+                return Err("请先保存 Agent 配置".into());
+            }
+            saved.enabled = enabled;
+        }
+        if saved.enabled {
+            if saved.selected.is_empty() {
+                return Err("请先为 Agent 选择模型".into());
+            }
+            let scope = self.key_scope()?;
+            for id in saved
+                .selected
+                .iter()
+                .map(|model| model.supplier_id)
+                .collect::<BTreeSet<_>>()
+            {
+                let supplier = file.supplier(id).ok_or("所选供应商已不可用，请调整选择")?;
+                self.check_available_keys(&scope, &supplier.key_ids)?;
+            }
+            if saved
+                .selected
+                .iter()
+                .any(|model| file.resolve(model).is_none())
+            {
+                return Err("所选模型已不可用，请调整选择".into());
+            }
+        }
+        let warning = if previous
+            .is_some_and(|old| old.enabled == saved.enabled && old.selected == saved.selected)
+        {
+            None
+        } else {
+            saved.revision = Uuid::new_v4();
+            if let Some(old) = file.assignments.iter_mut().find(|old| old.agent == agent) {
+                *old = saved.clone();
+            } else {
+                file.assignments.push(saved.clone());
+            }
+            self.persist(&file)?.map(str::to_owned)
+        };
+        Ok(SaveResult {
+            saved,
+            // Retry cleanup after availability is confirmed, without making the save depend on the journal.
+            cleanup_pending: enabled.is_some() && warning.is_none(),
+            warning,
+        })
+    }
+
     /// Updates availability and marks an actual change as pending application.
+    #[cfg(test)]
     pub fn set_enabled(
         &self,
         agent: Agent,
@@ -492,7 +1113,7 @@ impl Store {
         let _guard = self.lock()?;
         let mut file = self.load()?;
         let index = file.index(agent).ok_or("请先保存 Agent 配置")?;
-        check_revision(Some(&file.agents[index]), revision)?;
+        check_revision(Some(file.agents[index].revision), revision)?;
         let item = &mut file.agents[index];
         if enabled {
             self.check_available_keys(&self.key_scope()?, &item.key_ids)?;
@@ -537,20 +1158,25 @@ impl Store {
 
     /// Serializes read-modify-write and credential staging across panel instances.
     pub(crate) fn lock(&self) -> ConfigResult<File> {
-        let error = "无法锁定 Agent 配置";
+        let file = self.open_config_lock()?;
+        file.lock().map_err(|_| "无法锁定 Agent 配置")?;
+        Ok(file)
+    }
+
+    /// Opens the shared configuration lock file without waiting for a lock.
+    fn open_config_lock(&self) -> ConfigResult<File> {
+        let error = "无法锁定配置";
         #[cfg(target_os = "macos")]
         create_config_directory(&self.directory).map_err(|_| error)?;
         #[cfg(not(target_os = "macos"))]
         fs::create_dir_all(&self.directory).map_err(|_| error)?;
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.directory.join("agents.lock"))
-            .map_err(|_| error)?;
-        file.lock().map_err(|_| error)?;
-        Ok(file)
+            .map_err(|_| error)
     }
 
     /// Namespaces vault entries by the canonical directory, not a value copied with the JSON.
@@ -630,11 +1256,7 @@ impl Store {
         let file = self.load()?;
         journal.check_snapshot(&file)?;
         confirm_snapshot(&self.config_path()).map_err(|_| "无法确认配置已落盘，未清理系统凭据")?;
-        let live: BTreeSet<_> = file
-            .agents
-            .iter()
-            .flat_map(|item| item.key_ids.iter().copied())
-            .collect();
+        let live = file.credential_snapshot().references;
         journal
             .pending
             .retain(|&id| !live.contains(&id) && self.delete_key(&scope, id).is_err());
@@ -693,6 +1315,31 @@ impl Store {
                 // Never show an imported provider as usable without its local credentials.
                 saved.needs_restart |= saved.enabled;
                 saved.enabled = false;
+            }
+        }
+        if !config.agents.is_empty()
+            && (!config.suppliers.is_empty() || !config.assignments.is_empty())
+        {
+            return Err("配置混用了新版和旧版格式");
+        }
+        let mut suppliers = BTreeSet::new();
+        for saved in &mut config.suppliers {
+            if !suppliers.insert(saved.id) || saved.key_ids.iter().any(|id| !keys.insert(*id)) {
+                return Err("供应商配置包含重复的供应商或密钥引用");
+            }
+            validate_supplier(&saved.supplier)?;
+            if !scope_matches {
+                saved.key_ids.clear();
+            }
+        }
+        for item in &mut config.assignments {
+            if !agents.insert(item.agent)
+                || item.selected.iter().collect::<BTreeSet<_>>().len() != item.selected.len()
+            {
+                return Err("Agent 配置包含重复的 Agent 或模型引用");
+            }
+            if !scope_matches {
+                item.enabled = false;
             }
         }
         if !scope_matches {
@@ -756,16 +1403,6 @@ impl Store {
     fn read_key(&self, id: Uuid) -> ConfigResult<String> {
         read_secret(self.credential(&self.key_scope()?, id)?)
     }
-}
-
-fn enabled_harness(file: &ConfigFile, agent: Agent) -> ConfigResult<&SavedProfile> {
-    file.index(agent)
-        .map(|index| &file.agents[index])
-        .filter(|saved| saved.enabled)
-        .ok_or(match agent {
-            Agent::Claude => "请先启用 Claude Desktop 配置",
-            Agent::Gpt => "请先启用 ChatGPT Codex 配置",
-        })
 }
 
 fn os_credential(scope: &str, id: Uuid) -> ConfigResult<Arc<keyring::Entry>> {
@@ -954,22 +1591,22 @@ pub(crate) fn publish_config(
     Ok(None)
 }
 
-/// Resolves an edit against its own Agent and full provider URL before any credential access.
+/// Resolves an edit against the full provider URL before any credential access.
 fn key_changes(
-    previous: Option<&SavedProfile>,
+    previous: Option<(&str, &[Uuid])>,
     upstream: &Url,
     changes: KeyChanges,
 ) -> ConfigResult<(Vec<Uuid>, Vec<KeyInput>)> {
     let reusable = previous
-        .and_then(|profile| provider_url(&profile.profile.base_url).ok())
+        .and_then(|(base_url, _)| provider_url(base_url).ok())
         .is_some_and(|saved| saved == *upstream);
     let known = previous
         .filter(|_| reusable)
-        .map(|profile| profile.key_ids.as_slice())
+        .map(|(_, ids)| ids)
         .unwrap_or_default();
     let removals: BTreeSet<_> = changes.remove.into_iter().collect();
     if changes.add.len() > MAX_KEYS {
-        return Err("每个 Agent 最多保存 16 把密钥");
+        return Err("每个供应商最多保存 16 把密钥");
     }
     if removals.iter().any(|id| !known.contains(id)) {
         return Err("密钥列表已变化，请重新加载配置");
@@ -989,7 +1626,7 @@ fn key_changes(
         added.push(key);
     }
     if retained.len() + added.len() > MAX_KEYS {
-        return Err("每个 Agent 最多保存 16 把密钥");
+        return Err("每个供应商最多保存 16 把密钥");
     }
     if retained.is_empty() && added.is_empty() {
         return Err("请添加至少一把密钥");
@@ -1042,7 +1679,7 @@ fn validate_key_values(
     Ok(())
 }
 
-/// Uses Magpie's installed-directory convention, isolated under anew's name.
+/// Resolves anew's configuration directory using an absolute XDG override or the home directory.
 pub fn profile_directory() -> ConfigResult<PathBuf> {
     if let Some(root) = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -1057,16 +1694,45 @@ pub fn profile_directory() -> ConfigResult<PathBuf> {
 /// Validate stored structure separately from limits on new edits. Older legitimate
 /// selections remain editable without weakening the rules for a new save.
 fn validate_profile(profile: &Profile) -> ConfigResult<()> {
-    if profile.name.trim().is_empty() {
+    validate_config_fields(
+        &profile.name,
+        &profile.base_url,
+        &profile.models,
+        &profile.selected,
+    )
+}
+
+fn validate_supplier(supplier: &Supplier) -> ConfigResult<()> {
+    validate_config_fields(
+        &supplier.name,
+        &supplier.base_url,
+        &supplier.models,
+        &supplier.selected,
+    )
+}
+
+fn validate_config_fields(
+    name: &str,
+    base_url: &str,
+    models: &[Model],
+    selections: &[Selection],
+) -> ConfigResult<()> {
+    if name.trim().is_empty() {
         return Err("请输入名称");
     }
-    provider_url(&profile.base_url)?;
-    let catalog: BTreeSet<_> = profile.models.iter().map(|model| &model.id).collect();
-    if catalog.len() != profile.models.len() || catalog.iter().any(|id| id.trim().is_empty()) {
+    provider_url(base_url)?;
+    let catalog: BTreeSet<_> = models.iter().map(|model| &model.id).collect();
+    if catalog.len() != models.len() || catalog.iter().any(|id| id.trim().is_empty()) {
         return Err("模型列表包含重复或无效的 ID");
     }
     let mut selected = BTreeSet::new();
-    for model in &profile.selected {
+    for model in selections {
+        if model
+            .compact_percent
+            .is_some_and(|percent| !(1..=100).contains(&percent))
+        {
+            return Err("自动压缩触发阈值必须是 1 到 100 的整数百分比");
+        }
         if !catalog.contains(&model.id)
             || !selected.insert(&model.id)
             || model.context_override == Some(0)
@@ -1077,19 +1743,33 @@ fn validate_profile(profile: &Profile) -> ConfigResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_edit(profile: &Profile) -> ConfigResult<()> {
-    if profile.name.len() > MAX_NAME_BYTES {
+    validate_edit_fields(
+        &profile.name,
+        &profile.base_url,
+        &profile.models,
+        &profile.selected,
+    )
+}
+
+fn validate_edit_fields(
+    name: &str,
+    base_url: &str,
+    models: &[Model],
+    selected: &[Selection],
+) -> ConfigResult<()> {
+    if name.len() > MAX_NAME_BYTES {
         return Err("名称最多 256 字节");
     }
-    if profile.base_url.len() > MAX_URL_BYTES {
+    if base_url.len() > MAX_URL_BYTES {
         return Err("Base URL 最多 2048 字节");
     }
-    if profile.selected.len() > MAX_SELECTED {
-        return Err("每个 Agent 最多选择 64 个模型，请取消多余选择");
+    if selected.len() > MAX_SELECTED {
+        return Err("每个供应商最多选择 64 个模型，请取消多余选择");
     }
-    if profile.models.iter().any(|model| !valid_model(model))
-        || profile
-            .selected
+    if models.iter().any(|model| !valid_model(model))
+        || selected
             .iter()
             .any(|row| row.context_override.is_some_and(|size| size > MAX_CONTEXT))
     {
@@ -1145,7 +1825,8 @@ pub(crate) fn provider_url(base_url: &str) -> ConfigResult<Url> {
     Ok(url)
 }
 
-fn model_client(upstream: &Url) -> ureq::Agent {
+/// Builds the shared provider transport without redirects or a proxy for local upstreams.
+pub(crate) fn provider_client(upstream: &Url) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false);
@@ -1159,13 +1840,12 @@ fn model_client(upstream: &Url) -> ureq::Agent {
 
 /// Lists models with each key and merges successful results by their exact upstream ID.
 fn fetch_models(
-    agent: Agent,
     upstream: &Url,
     keys: impl IntoIterator<Item = (Uuid, ConfigResult<String>)>,
     deadline: Instant,
 ) -> ConfigResult<FetchResult> {
     let mut byte_budget = MAX_CATALOG_BYTES;
-    let client = model_client(upstream);
+    let client = provider_client(upstream);
     let mut endpoint = upstream.clone();
     endpoint
         .path_segments_mut()
@@ -1180,7 +1860,6 @@ fn fetch_models(
         let result = secret.and_then(|secret| {
             fetch_for_key(
                 &client,
-                agent,
                 &endpoint,
                 &secret,
                 deadline,
@@ -1263,10 +1942,9 @@ fn decode_model(row: serde_json::Value) -> Option<Model> {
     valid_model(&model).then_some(model)
 }
 
-/// Uses the selected Agent's standard authentication and follows Anthropic model pagination.
+/// Uses Bearer authentication and follows pagination advertised by the model list.
 fn fetch_for_key(
     client: &ureq::Agent,
-    agent: Agent,
     endpoint: &Url,
     key: &str,
     deadline: Instant,
@@ -1285,13 +1963,8 @@ fn fetch_for_key(
             .get(url.as_str())
             .config()
             .timeout_global(Some(remaining.min(Duration::from_secs(15))))
-            .build();
-        let request = match agent {
-            Agent::Claude => request
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01"),
-            Agent::Gpt => request.header("Authorization", format!("Bearer {key}")),
-        };
+            .build()
+            .header("Authorization", format!("Bearer {key}"));
         let mut response = request.call().map_err(|error| match error {
             ureq::Error::Timeout(_) => TIMEOUT,
             _ => "无法连接模型列表接口",
@@ -1329,7 +2002,7 @@ fn fetch_for_key(
         for row in page.data {
             accept_model(row)?;
         }
-        if agent == Agent::Gpt || !page.has_more {
+        if !page.has_more {
             return Ok(());
         }
         let cursor = page
@@ -1391,10 +2064,9 @@ mod tests {
             }
         });
         let endpoint = provider_url(&base).unwrap();
-        assert!(model_client(&endpoint).config().proxy().is_none());
+        assert!(provider_client(&endpoint).config().proxy().is_none());
         let rejected_id = Uuid::new_v4();
         let result = fetch_models(
-            Agent::Gpt,
             &endpoint,
             [
                 (Uuid::new_v4(), Ok("first".into())),
@@ -1418,9 +2090,9 @@ mod tests {
         );
     }
 
-    /// Checks Claude auth, pagination, and failure redaction when all keys fail.
+    /// Checks Bearer auth on every page and failure redaction when all keys fail.
     #[test]
-    fn follows_claude_pages_and_reports_total_failure() {
+    fn follows_model_pages_with_bearer_and_reports_total_failure() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
         let worker = std::thread::spawn(move || {
@@ -1448,24 +2120,20 @@ mod tests {
                     request
                         .headers()
                         .iter()
-                        .any(|entry| entry.field.equiv("x-api-key") && entry.value.as_str() == key)
+                        .any(|entry| entry.field.equiv("Authorization")
+                            && entry.value.as_str() == format!("Bearer {key}"))
                 );
-                assert!(
-                    request
-                        .headers()
-                        .iter()
-                        .any(|entry| entry.field.equiv("anthropic-version")
-                            && entry.value.as_str() == "2023-06-01")
-                );
+                assert!(request.headers().iter().all(|entry| {
+                    !entry.field.equiv("x-api-key") && !entry.field.equiv("anthropic-version")
+                }));
                 request
                     .respond(Response::from_string(body).with_status_code(status))
                     .unwrap();
             }
         });
         let endpoint = provider_url(&base).unwrap();
-        assert!(model_client(&endpoint).config().proxy().is_none());
+        assert!(provider_client(&endpoint).config().proxy().is_none());
         let models = fetch_models(
-            Agent::Claude,
             &endpoint,
             [(Uuid::new_v4(), Ok("demo".into()))],
             Instant::now() + Duration::from_secs(5),
@@ -1473,7 +2141,6 @@ mod tests {
         .unwrap()
         .models;
         let failed = fetch_models(
-            Agent::Claude,
             &endpoint,
             [(Uuid::new_v4(), Ok("bad".into()))],
             Instant::now() + Duration::from_secs(5),
@@ -1521,7 +2188,6 @@ mod tests {
         });
         let id = Uuid::new_v4();
         let result = fetch_models(
-            Agent::Claude,
             &upstream,
             [(id, Ok("fixture-key".into()))],
             Instant::now() + Duration::from_secs(5),
@@ -1556,7 +2222,6 @@ mod tests {
             }
         });
         let result = fetch_models(
-            Agent::Gpt,
             &upstream,
             ["first", "second"].map(|key| (Uuid::new_v4(), Ok(key.into()))),
             Instant::now() + Duration::from_secs(5),
@@ -1584,7 +2249,6 @@ mod tests {
             }
         });
         let result = fetch_models(
-            Agent::Claude,
             &upstream,
             [(Uuid::new_v4(), Ok("key".into()))],
             Instant::now() + Duration::from_secs(10),
@@ -1611,6 +2275,7 @@ mod tests {
             profile.selected.push(Selection {
                 id,
                 context_override: Some(MAX_CONTEXT),
+                compact_percent: None,
             });
         }
         let add: Vec<_> = (0..MAX_KEYS)
@@ -1626,6 +2291,7 @@ mod tests {
         profile.selected.push(Selection {
             id: "excess".into(),
             context_override: None,
+            compact_percent: None,
         });
         assert!(validate_edit(&profile).is_err());
     }
@@ -1659,7 +2325,6 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_millis(500);
         let result = fetch_models(
-            Agent::Claude,
             &upstream,
             [
                 (Uuid::new_v4(), Ok("first".into())),
@@ -1944,6 +2609,49 @@ mod tests {
             assert!(store.toggle(Agent::Claude, true).is_err());
             assert_eq!(fs::read(store.config_path()).unwrap(), file);
         }
+    }
+
+    /// A failed publish keeps credentials; only a durable removal permits retiring the key.
+    #[test]
+    fn supplier_removal_retires_only_its_key_after_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::for_test(directory.path().to_owned());
+        let create = |name: &str| {
+            store
+                .save_supplier(
+                    Uuid::new_v4(),
+                    Supplier {
+                        name: name.into(),
+                        base_url: "https://fixture.invalid/v1".into(),
+                        models: Vec::new(),
+                        selected: Vec::new(),
+                    },
+                    add_test_key(name),
+                    None,
+                )
+                .unwrap()
+                .saved
+        };
+        let removed = create("removed-key");
+        let kept = create("kept-key");
+        let config = store.config_path();
+        let permissions = fs::metadata(&config).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&config, readonly).unwrap();
+        let denied = store.remove_supplier(removed.id, removed.revision);
+        fs::set_permissions(&config, permissions).unwrap();
+        assert!(denied.is_err());
+        assert_eq!(store.panel_config().unwrap().suppliers.len(), 2);
+        assert_eq!(store.read_key(removed.key_ids[0]).unwrap(), "removed-key");
+
+        let result = store.remove_supplier(removed.id, removed.revision).unwrap();
+        assert!(result.saved.is_empty() && result.cleanup_pending && result.warning.is_none());
+        assert_eq!(store.panel_config().unwrap().suppliers[0].id, kept.id);
+        assert_eq!(store.read_key(removed.key_ids[0]).unwrap(), "removed-key");
+        store.recover().unwrap();
+        assert!(store.read_key(removed.key_ids[0]).is_err());
+        assert_eq!(store.read_key(kept.key_ids[0]).unwrap(), "kept-key");
     }
 
     #[test]
@@ -2255,6 +2963,7 @@ mod tests {
                 profile.selected.push(Selection {
                     id,
                     context_override: None,
+                    compact_percent: None,
                 });
             }
         }
@@ -2305,7 +3014,6 @@ mod tests {
         });
         let fetch = || {
             fetch_models(
-                Agent::Gpt,
                 &base,
                 [(Uuid::new_v4(), Ok("fixture-key".into()))],
                 Instant::now() + Duration::from_secs(5),
@@ -2340,7 +3048,7 @@ mod tests {
                 Some(saved.revision),
             )
             .unwrap();
-        let stale = store.prepare_fetch(
+        let stale = store.fetch(
             Agent::Gpt,
             &saved.profile.base_url,
             KeyChanges {
@@ -2348,6 +3056,7 @@ mod tests {
                 add: vec![],
             },
             Some(saved.revision),
+            Instant::now(),
         );
         assert!(matches!(stale, Err(error) if error.conflict));
     }
@@ -2364,6 +3073,7 @@ mod tests {
         file.agents[0].profile.selected.push(Selection {
             id: "missing".into(),
             context_override: None,
+            compact_percent: None,
         });
         store.persist(&file).unwrap();
         let disk = fs::read(store.config_path()).unwrap();
@@ -2377,46 +3087,54 @@ mod tests {
     }
 
     #[test]
-    fn desktop_credentials_are_limited_to_their_enabled_agent() {
+    fn local_gateway_credentials_and_routes_are_agent_scoped() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::for_test(root.path().to_owned());
-        let gpt = store
-            .save(fixture_profile(), add_test_key("gpt-fixture"), None)
-            .unwrap()
-            .saved;
-        store.toggle(Agent::Gpt, true).unwrap();
         let mut profile = fixture_profile();
-        profile.agent = Agent::Claude;
-        let saved = store
-            .save(profile, add_test_key("claude-fixture"), None)
-            .unwrap()
-            .saved;
-        let key = saved.key_ids[0];
-        assert!(store.harness_credential(Agent::Claude, key).is_err());
-        store.toggle(Agent::Claude, true).unwrap();
+        profile.models.push(Model {
+            id: "m".into(),
+            name: "Model".into(),
+            upstream_context: None,
+        });
+        profile.selected.push(Selection {
+            id: "m".into(),
+            context_override: None,
+            compact_percent: None,
+        });
+        for (agent, key) in [
+            (Agent::Gpt, "gpt-fixture"),
+            (Agent::Claude, "claude-fixture"),
+        ] {
+            profile.agent = agent;
+            store
+                .save(profile.clone(), add_test_key(key), None)
+                .unwrap();
+            store.toggle(agent, true).unwrap();
+            let guard = store.lock().unwrap();
+            store.ensure_gateway_token(agent).unwrap();
+            assert_ne!(store.gateway_token(agent).unwrap(), key);
+            drop(guard);
+        }
+        assert_ne!(
+            store.gateway_token(Agent::Claude).unwrap(),
+            store.gateway_token(Agent::Gpt).unwrap()
+        );
+        let claude = store.harness_profile(Agent::Claude).unwrap();
+        let gpt = store.harness_profile(Agent::Gpt).unwrap();
+        let claude = &claude.models[0].alias;
+        let gpt = &gpt.models[0].alias;
         assert_eq!(
-            store.harness_credential(Agent::Claude, key).unwrap(),
+            store.gateway_route(Agent::Claude, claude).unwrap().secret,
             "claude-fixture"
         );
         assert_eq!(
-            store
-                .harness_credential(Agent::Gpt, gpt.key_ids[0])
-                .unwrap(),
+            store.gateway_route(Agent::Gpt, gpt).unwrap().secret,
             "gpt-fixture"
         );
-        assert!(
-            store
-                .harness_credential(Agent::Claude, gpt.key_ids[0])
-                .is_err()
-        );
-        assert!(store.harness_credential(Agent::Gpt, key).is_err());
-        assert!(
-            store
-                .harness_credential(Agent::Claude, Uuid::new_v4())
-                .is_err()
-        );
+        assert!(store.gateway_route(Agent::Claude, gpt).is_err());
+        assert!(store.gateway_route(Agent::Gpt, "m").is_err());
         store.toggle(Agent::Claude, false).unwrap();
-        assert!(store.harness_credential(Agent::Claude, key).is_err());
+        assert!(store.gateway_route(Agent::Claude, claude).is_err());
         assert!(store.harness_profile(Agent::Claude).is_err());
     }
 
