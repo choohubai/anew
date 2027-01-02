@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc},
     task::JoinHandle,
     time::timeout,
 };
@@ -33,6 +33,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_INFERENCE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UPSTREAM_REQUESTS: usize = 16;
+const UPSTREAM_SLOT_WAIT: Duration = Duration::from_secs(30);
 const HEALTH_PATH: &str = "/health";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -208,8 +209,11 @@ async fn handle(
     else {
         return error(StatusCode::UNAUTHORIZED, "本地网关凭据无效");
     };
-    let Ok(permit) = slots.try_acquire_owned() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "网关请求过多");
+    let permit = match timeout(UPSTREAM_SLOT_WAIT, Arc::clone(&slots).acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) | Err(_) => {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "网关请求过多");
+        }
     };
     let (parts, body) = request.into_parts();
     let Ok(Ok(body)) = timeout(
@@ -251,42 +255,47 @@ async fn handle(
         .expect("validated provider URL")
         .extend(operation.split('/'));
     endpoint.set_query(parts.uri.query());
-    let (response, ready) = oneshot::channel();
     let (chunks, body) = mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
+    let mut upstream = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut upstream =
-            match open_upstream(agent, &endpoint, &route.secret, &parts.headers, payload) {
-                Ok(upstream) => upstream,
-                Err(()) => {
-                    let _ = response.send(Err((StatusCode::BAD_GATEWAY, "无法连接所选供应商")));
-                    return;
-                }
-            };
-        let code = upstream.status();
-        if !code.is_success() {
-            let code = if code.is_client_error() || code.is_server_error() {
-                code
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            let _ = response.send(Err((code, "所选供应商未成功处理请求")));
-            return;
+        open_upstream(agent, &endpoint, &route.secret, &parts.headers, payload)
+    });
+    let opened = tokio::select! {
+        result = &mut upstream => result,
+        _ = chunks.closed() => {
+            upstream.abort();
+            return error(StatusCode::BAD_GATEWAY, "未收到供应商响应");
         }
-        let kind = upstream
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-        let content_type =
-            if kind.is_some_and(|kind| kind.split(';').next() == Some("text/event-stream")) {
-                "text/event-stream"
-            } else {
-                "application/json"
-            };
-        if response.send(Ok((code, content_type))).is_err() {
-            return;
-        }
-        let mut reader = upstream.body_mut().as_reader();
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "未收到供应商响应"),
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(()) => return error(StatusCode::BAD_GATEWAY, "无法连接所选供应商"),
+    };
+    let code = opened.status();
+    if !code.is_success() {
+        let code = if code.is_client_error() || code.is_server_error() {
+            code
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return error(code, "所选供应商未成功处理请求");
+    }
+    let kind = opened
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let content_type =
+        if kind.is_some_and(|kind| kind.split(';').next() == Some("text/event-stream")) {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+    tokio::task::spawn_blocking(move || {
+        let mut reader = opened.body_mut().as_reader();
         let mut buffer = [0; 8192];
         while !chunks.is_closed() {
             let item = match reader.read(&mut buffer) {
@@ -302,13 +311,7 @@ async fn handle(
             }
         }
     });
-    match ready.await {
-        Ok(Ok((code, content_type))) => {
-            panel::text(code, content_type, Bytes::new()).map(|_| ChunkBody(body).boxed_unsync())
-        }
-        Ok(Err((code, reason))) => error(code, reason),
-        Err(_) => error(StatusCode::BAD_GATEWAY, "未收到供应商响应"),
-    }
+    panel::text(code, content_type, Bytes::new()).map(|_| ChunkBody(body).boxed_unsync())
 }
 
 /// Passes only native protocol headers and replaces the local token with the selected upstream key.

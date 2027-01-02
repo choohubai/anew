@@ -27,6 +27,7 @@ let loaded = false;
 let editButton;
 let catalog = [];
 let retainedModels = [];
+let missingModels = [];
 let selected = new Map();
 let removed = new Set();
 let busy = false;
@@ -374,7 +375,9 @@ function loadEditor(saved) {
   catalogProvider = providerAddress(base.value);
   catalog = [];
   retainedModels = profile?.models || [];
+  missingModels = [];
   selected = new Map((profile?.selected || []).map(({ id, contextOverride, compactPercent }) => [id, { contextOverride, compactPercent: compactPercent ?? null }]));
+  missingModels = unavailableModels();
   removed = new Set();
   keys.replaceChildren();
   renderStoredKeys();
@@ -696,7 +699,10 @@ function modelRow(model) {
       return;
     }
     if (checkbox.checked) selected.set(model.id, { contextOverride: null, compactPercent: null });
-    else selected.delete(model.id);
+    else {
+      selected.delete(model.id);
+      missingModels = missingModels.filter(item => item.id !== model.id);
+    }
     context.value = compact.value = '';
     syncSettings();
     renderCount();
@@ -714,6 +720,12 @@ function renderCount() {
     : `已选 ${selected.size} 个，最多 ${limits.selected} 个。`;
 }
 
+/** Models that are still selected but no longer present in the saved catalog. */
+function unavailableModels() {
+  const known = new Set([...retainedModels, ...catalog].map(({ id }) => id));
+  return [...selected.keys()].filter(id => !known.has(id)).map(id => ({ id, name: id }));
+}
+
 /** Refreshes the rows after a profile change or successful list request. */
 function renderModels() {
   models.replaceChildren();
@@ -723,11 +735,20 @@ function renderModels() {
     rows.append(...retainedModels.map(modelRow));
     models.append(heading, rows);
   }
+  if (missingModels.length) {
+    const rows = element('div', undefined, 'rows');
+    rows.append(...missingModels.map(model => {
+      const row = modelRow(model);
+      row.querySelector('.model-choice')?.append(element('small', '供应商已不再提供此模型，保存时会移除该选择。'));
+      return row;
+    }));
+    models.append(element('h3', '供应商已不再提供（不可用）'), rows);
+  }
   if (catalog.length) {
     const rows = element('div', undefined, 'rows');
     rows.append(...catalog.map(modelRow));
     models.append(element('h3', `本次目录 · ${catalog.length} 个模型`), rows);
-  } else if (!retainedModels.length) {
+  } else if (!retainedModels.length && !missingModels.length) {
     models.append(element('p', '暂无模型，填写 Base URL 和密钥后点击「获取模型」。', 'empty'));
   }
   renderCount();
@@ -747,6 +768,7 @@ function handleUpstreamChange() {
   catalogProvider = upstream;
   catalog = [];
   retainedModels = [];
+  missingModels = [];
   selected.clear();
   renderModels();
   status('供应商设置已更改，请重新获取模型。');
@@ -770,9 +792,13 @@ function showKeyFailures(failures) {
 function applyCatalog(result) {
   if (result.successfulKeys === 0) return [];
   const next = new Set(result.models.map(({ id }) => id));
-  const missing = [...retainedModels, ...catalog].filter(({ id }) => selected.has(id) && !next.has(id));
+  const known = new Map([...missingModels, ...retainedModels, ...catalog].map(model => [model.id, model]));
+  const missing = [...known.values()].filter(({ id }) => selected.has(id) && !next.has(id));
   if (!result.failures.length) {
     for (const model of missing) selected.delete(model.id);
+    missingModels = [];
+  } else {
+    missingModels = missing;
   }
   retainedModels = result.failures.length ? missing : [];
   catalog = result.models;

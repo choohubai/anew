@@ -298,6 +298,35 @@ struct ConfigFile {
     loaded_credentials: Option<CredentialSnapshot>,
 }
 
+impl ConfigFile {
+    fn from_loaded(
+        agents: Vec<SavedProfile>,
+        suppliers: Vec<SavedSupplier>,
+        assignments: Vec<AgentSelection>,
+        key_scope: Option<String>,
+    ) -> Self {
+        Self {
+            agents,
+            suppliers,
+            assignments,
+            key_scope,
+            loaded_credentials: None,
+        }
+    }
+
+    /// Writes only the new schema; legacy Agent records are migrated first.
+    fn serialized_for_write(&self) -> ConfigResult<serde_json::Value> {
+        let mut file = Self::from_loaded(
+            self.agents.clone(),
+            self.suppliers.clone(),
+            self.assignments.clone(),
+            self.key_scope.clone(),
+        );
+        file.migrate_profiles();
+        serde_json::to_value(&file).map_err(|_| "无法序列化配置")
+    }
+}
+
 // Only credential ownership matters here; a name, model or availability edit
 // must not invalidate a pending cleanup.
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -342,15 +371,48 @@ impl ConfigFile {
             references: self
                 .agents
                 .iter()
-                .map(|item| &item.key_ids)
-                .chain(self.suppliers.iter().map(|item| &item.key_ids))
-                .flatten()
-                .copied()
+                .flat_map(|item| item.key_ids.iter().copied())
+                .chain(self.suppliers.iter().flat_map(|item| item.key_ids.iter().copied()))
                 .collect(),
         }
     }
 
+    fn supplier(&self, id: Uuid) -> Option<&SavedSupplier> {
+        self.suppliers.iter().find(|saved| saved.id == id)
+    }
+
+    fn assignment(&self, agent: Agent) -> Option<&AgentSelection> {
+        self.assignments.iter().find(|saved| saved.agent == agent)
+    }
+
+    /// Serves only the configured and enabled Agent for this protocol.
+    fn enabled_assignment(&self, agent: Agent) -> ConfigResult<&AgentSelection> {
+        self.assignment(agent)
+            .filter(|item| item.enabled)
+            .ok_or("请先启用 Agent 配置")
+    }
+
+    /// Resolves only models that are both in the supplier catalog and still selected.
+    fn resolve(&self, model: &ModelRef) -> Option<&SavedSupplier> {
+        self.supplier(model.supplier_id).filter(|saved| {
+            saved.supplier.models.iter().any(|row| row.id == model.id)
+                && saved.supplier.selected.iter().any(|row| row.id == model.id)
+        })
+    }
+
+    fn assignment_references(&self, supplier_id: Uuid, model_id: &str) -> bool {
+        self.assignments.iter().any(|item| {
+            item.selected
+                .iter()
+                .any(|row| row.supplier_id == supplier_id && row.id == model_id)
+        })
+    }
+
+    /// Moves legacy Agent records into suppliers and assignments before any edit.
     fn migrate_profiles(&mut self) {
+        if self.agents.is_empty() {
+            return;
+        }
         for saved in self.agents.drain(..) {
             let Profile {
                 agent,
@@ -388,26 +450,6 @@ impl ConfigFile {
                 revision: saved.revision,
             });
         }
-    }
-
-    fn supplier(&self, id: Uuid) -> Option<&SavedSupplier> {
-        self.suppliers.iter().find(|saved| saved.id == id)
-    }
-
-    fn assignment(&self, agent: Agent) -> Option<&AgentSelection> {
-        self.assignments.iter().find(|saved| saved.agent == agent)
-    }
-
-    /// Serves only the configured and enabled Agent for this protocol.
-    fn enabled_assignment(&self, agent: Agent) -> ConfigResult<&AgentSelection> {
-        self.assignment(agent)
-            .filter(|item| item.enabled)
-            .ok_or("请先启用 Agent 配置")
-    }
-
-    fn resolve(&self, model: &ModelRef) -> Option<&SavedSupplier> {
-        self.supplier(model.supplier_id)
-            .filter(|saved| saved.supplier.selected.iter().any(|row| row.id == model.id))
     }
 
     /// Finds the legacy configuration used by storage fixtures.
@@ -862,6 +904,20 @@ impl Store {
         file.migrate_profiles();
         let previous = file.supplier(id);
         check_revision(previous.map(|old| old.revision), revision)?;
+        if let Some(previous) = previous {
+            if let Some(model) = previous
+                .supplier
+                .selected
+                .iter()
+                .find(|row| !selected.contains(&row.id) && file.assignment_references(id, &row.id))
+            {
+                return Err(format!(
+                    "模型 {} 仍被 Agent 引用，请先在 Agent 页取消选择后再保存供应商",
+                    model.id
+                )
+                .into());
+            }
+        }
         let scope = self.key_scope()?;
         let (key_ids, added) = key_changes(
             previous.map(|old| (old.supplier.base_url.as_str(), old.key_ids.as_slice())),
@@ -1352,7 +1408,9 @@ impl Store {
     fn persist(&self, config: &ConfigFile) -> ConfigResult<Option<&'static str>> {
         let path = self.config_path();
         check_config_path(&path)?;
-        self.write_config(config, &path).map_err(config_write_error)
+        let serialized = config.serialized_for_write()?;
+        self.write_config(&serialized, &path)
+            .map_err(config_write_error)
     }
 
     fn write_config(
